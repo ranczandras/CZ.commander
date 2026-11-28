@@ -588,6 +588,18 @@ public final class CommanderAppDelegate: NSObject, NSApplicationDelegate {
                 let types = pb.types?.map(\.rawValue).joined(separator: ",") ?? ""
                 try? ("read=\(read) types=\(types)\n").write(toFile: (dir as NSString).appendingPathComponent("pbcheck.txt"), atomically: true, encoding: .utf8)
                 pb.releaseGlobally()
+            case "password":
+                // An encrypted zip: the progress window asks for its password.
+                let sec = (dir as NSString).appendingPathComponent("pw-src")
+                try? FileManager.default.createDirectory(atPath: sec, withIntermediateDirectories: true)
+                try? "secret".write(toFile: sec + "/s.txt", atomically: true, encoding: .utf8)
+                let zip = Process()
+                zip.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+                zip.currentDirectoryURL = URL(fileURLWithPath: sec)
+                zip.arguments = ["-q", "-P", "letmein", (dir as NSString).appendingPathComponent("locked.zip"), "s.txt"]
+                try? zip.run(); zip.waitUntilExit()
+                FileOperationManager.shared.unpack([(dir as NSString).appendingPathComponent("locked.zip")],
+                                                   to: (dir as NSString).appendingPathComponent("pw-out"), alwaysFolder: false)
             case "uninstaller":
                 AppUninstallerWindowController.show(viewModel: vm)
                 // CZ_UNINSTALL_APP=/Applications/X.app preselects an app (read-only preview).
@@ -597,7 +609,7 @@ public final class CommanderAppDelegate: NSObject, NSApplicationDelegate {
             default: break
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + (dialogs[i] == "uninstaller" ? 6.0 : (dialogs[i] == "fileop" ? 2.0 : 1.0))) {
-                let shotWindow = AuxWindow.window(dialogs[i] == "youtube" ? "youtube" : dialogs[i]) ?? window
+                let shotWindow = AuxWindow.window(dialogs[i] == "password" ? "fileop" : dialogs[i]) ?? window
                 if let view = shotWindow.contentView, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
                     view.cacheDisplay(in: view.bounds, to: rep)
                     let url = URL(fileURLWithPath: dir).appendingPathComponent("dialog_\(dialogs[i]).png")

@@ -1685,12 +1685,12 @@ public final class CommanderViewModel: ObservableObject {
     }
 
     public func openUnpackDialog() {
-        let archives = activePanel.actionableItems.filter { $0.isArchive }
+        let archives = activePanel.actionableItems.filter { $0.isUnpackable }
         if !archives.isEmpty {
             activeSheet = .unpackDialog(archives: archives, destinationDir: inactivePanel.currentPath)
             return
         }
-        let allArchivesInPanel = activePanel.displayedItems.filter { $0.isArchive }
+        let allArchivesInPanel = activePanel.displayedItems.filter { $0.isUnpackable }
         if !allArchivesInPanel.isEmpty {
             activeSheet = .unpackDialog(archives: [allArchivesInPanel[0]], destinationDir: inactivePanel.currentPath)
         } else {

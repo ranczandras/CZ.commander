@@ -14,8 +14,8 @@ final class FileOperationManager: ObservableObject {
     enum Kind {
         case copy(sources: [String], destination: String, options: FileOperationOptions)
         case move(sources: [String], destination: String, options: FileOperationOptions)
-        case unpack(archives: [String], destination: String, alwaysFolder: Bool)
-        case extract(archive: String, entries: [String], destination: String)
+        case unpack(archives: [String], destination: String, alwaysFolder: Bool, password: String? = nil)
+        case extract(archive: String, entries: [String], destination: String, password: String? = nil)
         /// Dropbox -> Mac. `deleteAfter`: F6 (moves Dropbox items to Dropbox's deleted files).
         case dropboxDownload(items: [DropboxEntry], destination: String, deleteAfter: Bool, openAfter: Bool)
         /// Mac -> Dropbox. `trashAfter`: F6 (local originals go to the Trash).
@@ -37,6 +37,33 @@ final class FileOperationManager: ObservableObject {
         case finished
         case cancelled
         case failed(String)
+        /// An encrypted archive: the dialog asks for the password and runs the job again.
+        case needsPassword(archive: String, wrong: Bool)
+    }
+
+    private var passwordJob: Job?
+
+    /// Runs the job that stopped for a password again, with `password`.
+    func retry(withPassword password: String) {
+        guard let job = passwordJob else { return }
+        passwordJob = nil
+        let kind: Kind
+        switch job.kind {
+        case .unpack(let a, let d, let f, _): kind = .unpack(archives: a, destination: d, alwaysFolder: f, password: password)
+        case .extract(let a, let e, let d, _): kind = .extract(archive: a, entries: e, destination: d, password: password)
+        default: return
+        }
+        run(Job(kind: kind, title: job.title, onFinish: job.onFinish), showDialog: true)
+    }
+
+    func cancelPasswordRequest() {
+        passwordJob = nil
+        outcome = .running
+        hideDialog()
+        if let next = queued.first {
+            queued.removeFirst()
+            run(next, showDialog: false)
+        }
     }
 
     @Published private(set) var current: Job? = nil
@@ -191,15 +218,15 @@ final class FileOperationManager: ObservableObject {
                 case .move(let sources, let destination, let options):
                     try TransferEngine.copyOrMove(sources: sources, to: destination, isMove: true, options: options,
                                                   control: control, progress: report)
-                case .unpack(let archives, let destination, let alwaysFolder):
+                case .unpack(let archives, let destination, let alwaysFolder, let password):
                     for archive in archives {
                         try ArchiveEngine.unpackArchive(archivePath: archive, toDirectory: destination,
-                                                        unpackEachToSeparateSubdir: alwaysFolder,
+                                                        unpackEachToSeparateSubdir: alwaysFolder, password: password,
                                                         control: control, progress: report)
                     }
-                case .extract(let archive, let entries, let destination):
+                case .extract(let archive, let entries, let destination, let password):
                     try ArchiveEngine.unpackArchive(archivePath: archive, toDirectory: destination, specificEntries: entries,
-                                                    control: control, progress: report)
+                                                    password: password, control: control, progress: report)
                 case .dropboxDownload(let items, let destination, let deleteAfter, let openAfter):
                     let paths = try await DropboxTransfer.download(items, to: destination,
                                                                    options: FileOperationOptions(overwritePolicy: openAfter ? .overwriteAll : .ask),
@@ -220,6 +247,8 @@ final class FileOperationManager: ObservableObject {
                 }
             } catch is TransferCancelledError {
                 result = .cancelled
+            } catch let e as ArchivePasswordError where !e.unsupported {
+                result = .needsPassword(archive: e.archivePath, wrong: e.wrongPassword)
             } catch {
                 result = .failed(error.localizedDescription)
             }
@@ -242,6 +271,10 @@ final class FileOperationManager: ObservableObject {
         switch result {
         case .failed:
             // Keep the dialog (or reopen it) so the error is seen.
+            showDialog()
+            return
+        case .needsPassword:
+            passwordJob = job
             showDialog()
             return
         case .cancelled:
@@ -312,6 +345,8 @@ struct FileOperationProgressView: View {
 
             if let conflict = manager.pendingConflict {
                 conflictPanel(conflict)
+            } else if case .needsPassword(let archive, let wrong) = manager.outcome, manager.current == nil {
+                passwordPanel(archive: archive, wrong: wrong)
             } else if case .failed(let message) = manager.outcome, manager.current == nil {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.red)
@@ -355,6 +390,47 @@ struct FileOperationProgressView: View {
     }
 
     @State private var lastTitle = ""
+
+    // MARK: Password
+
+    @State private var password = ""
+
+    private func passwordPanel(archive: String, wrong: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "lock.fill").foregroundColor(.orange)
+                Text(wrong ? "Wrong password, try again" : "Password required")
+                    .font(.system(size: 13, weight: .bold))
+            }
+            Text((archive as NSString).lastPathComponent + " is encrypted.")
+                .font(.system(size: 12))
+            SecureField("Password", text: $password)
+                .textFieldStyle(SquareTextFieldStyle())
+                .onSubmit { submitPassword() }
+            HStack {
+                Spacer()
+                Button("Cancel") {
+                    password = ""
+                    manager.cancelPasswordRequest()
+                }
+                .keyboardShortcut(.cancelAction)
+                Button("Unpack") { submitPassword() }
+                    .buttonStyle(SquareProminentButtonStyle())
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(password.isEmpty)
+            }
+        }
+        .padding(10)
+        .background(Rectangle().fill(Color.orange.opacity(0.08)))
+        .overlay(Rectangle().stroke(Color.orange.opacity(0.5), lineWidth: 1))
+    }
+
+    private func submitPassword() {
+        guard !password.isEmpty else { return }
+        let pw = password
+        password = ""  // never kept after use
+        manager.retry(withPassword: pw)
+    }
 
     // MARK: File exists
 

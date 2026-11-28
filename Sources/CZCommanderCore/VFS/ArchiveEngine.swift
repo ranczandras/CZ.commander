@@ -353,9 +353,15 @@ public enum ArchiveEngine {
         toDirectory destinationDirectory: String,
         specificEntries: [String]? = nil,
         unpackEachToSeparateSubdir: Bool = false,
+        password: String? = nil,
         control: TransferControl? = nil,
         progress: ((FileOperationProgress) -> Void)? = nil
     ) throws -> String {
+        // A single compressed file (.gz / .bz2 / .xz): decompress it into the folder.
+        if specificEntries == nil, let kind = singleFileCompression((archivePath as NSString).lastPathComponent) {
+            return try decompressSingleFile(archivePath, kind: kind, into: destinationDirectory,
+                                            control: control, progress: progress)
+        }
         let fm = FileManager.default
         let wholeArchive = specificEntries?.isEmpty ?? true
         var wrap = unpackEachToSeparateSubdir
@@ -373,11 +379,20 @@ public enum ArchiveEngine {
 
         // Finder zips carry resource-fork copies in __MACOSX and .DS_Store files: never unpack them.
         var args = ["-xf", archivePath, "-C", finalDestDir, "--exclude", "__MACOSX", "--exclude", ".DS_Store"]
+        if let password, !password.isEmpty {
+            args += ["--passphrase", password]
+        }
         if let entries = specificEntries, !entries.isEmpty {
             args.append(contentsOf: entries)
         }
         if control == nil && progress == nil {
-            _ = try runCommand(executable: "/usr/bin/tar", arguments: args)
+            do {
+                _ = try runCommand(executable: "/usr/bin/tar", arguments: args)
+            } catch {
+                if let e = ArchivePasswordError.from(tarErrors: [error.localizedDescription], archivePath: archivePath,
+                                                     passwordGiven: password?.isEmpty == false) { throw e }
+                throw error
+            }
         } else {
             try runTarWithProgress(archivePath: archivePath, arguments: args, specificEntries: specificEntries,
                                    destination: finalDestDir, control: control, progress: progress)
@@ -420,7 +435,10 @@ public enum ArchiveEngine {
         var buffer = Data()
         var errorLines: [String] = []
         func handle(_ line: String) {
-            guard line.hasPrefix("x ") else {
+            // "x name: Some error" is a failed entry, not an extracted one.
+            let lower = line.lowercased()
+            guard line.hasPrefix("x "), !(lower.contains("passphrase") || lower.contains(": unknown error")
+                                          || lower.contains("not supported") || lower.contains("can't")) else {
                 if !line.isEmpty { errorLines.append(line) }
                 return
             }
@@ -479,6 +497,10 @@ public enum ArchiveEngine {
         let errors = errorLines
         lock.unlock()
         if p.terminationStatus != 0 {
+            let given = arguments.contains("--passphrase")
+            if let passwordError = ArchivePasswordError.from(tarErrors: errors, archivePath: archivePath, passwordGiven: given) {
+                throw passwordError
+            }
             throw NSError(domain: "CZCommander.Archive", code: Int(p.terminationStatus),
                           userInfo: [NSLocalizedDescriptionKey: errors.last ?? "Unpacking failed (tar \(p.terminationStatus))."])
         }

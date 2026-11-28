@@ -165,10 +165,21 @@ public struct FileItem: Identifiable, Hashable, Codable, Sendable {
         let lower = name.lowercased()
         let archiveSuffixes = [
             ".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tbz",
-            ".tar.xz", ".txz", ".7z", ".iso", ".cpio", ".xar", ".jar", ".war", ".ipa"
+            ".tar.xz", ".txz", ".7z", ".iso", ".cpio", ".xar", ".jar", ".war", ".ipa",
+            // also read by the system's libarchive (bsdtar)
+            ".rar", ".cab", ".lzh", ".lha", ".pkg", ".deb", ".ar", ".apk",
         ]
         return archiveSuffixes.contains { lower.hasSuffix($0) }
     }
+
+    /// One compressed file (.gz / .bz2 / .xz that is not a .tar.*): F9 unpacks it next to itself.
+    public var isCompressedFile: Bool {
+        if isDirectory { return false }
+        return ArchiveEngine.singleFileCompression(name) != nil
+    }
+
+    /// Anything F9 can unpack.
+    public var isUnpackable: Bool { isArchive || isCompressedFile }
 
     public var effectiveSize: Int64 {
         if isDirectory {
