@@ -146,6 +146,43 @@ public enum AppUninstallEngine {
         return nil
     }
 
+    /// Asks Finder to move `paths` to the Trash. Finder asks for an administrator password when an
+    /// item belongs to root (apps installed from a .pkg) and has the right to remove apps, so it
+    /// succeeds where a direct move is refused. Returns nil on success or Finder's error text.
+    public static func trashWithFinder(_ paths: [String]) -> String? {
+        guard !paths.isEmpty else { return nil }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", finderDeleteScript(paths)]
+        let errorPipe = Pipe()
+        process.standardError = errorPipe
+        process.standardOutput = Pipe()
+        do {
+            try process.run()
+            process.waitUntilExit()
+        } catch {
+            return error.localizedDescription
+        }
+        if process.terminationStatus == 0 { return nil }
+        let text = String(data: errorPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return text.isEmpty ? "Finder could not move it to the Trash." : text
+    }
+
+    /// AppleScript that moves `paths` to the Trash; quotes and backslashes in names are escaped.
+    public static func finderDeleteScript(_ paths: [String]) -> String {
+        func quoted(_ p: String) -> String {
+            "POSIX file \"" + p.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+        }
+        return "tell application \"Finder\" to delete {" + paths.map(quoted).joined(separator: ", ") + "}"
+    }
+
+    /// osascript error when the user has not allowed CZ.commander to control Finder.
+    public static func isAutomationDenied(_ message: String) -> Bool {
+        message.contains("-1743") || message.lowercased().contains("not authorized to send apple events")
+            || message.lowercased().contains("not allowed to send apple events")
+    }
+
     /// The "restricted" file flag set by System Integrity Protection.
     public static func isSIPProtected(_ path: String) -> Bool {
         var st = stat()
