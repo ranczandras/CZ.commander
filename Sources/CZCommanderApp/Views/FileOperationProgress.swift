@@ -168,6 +168,7 @@ final class FileOperationManager: ObservableObject {
     /// The progress dialog is its own movable window that floats above the main window.
     func showDialog() {
         let vm = viewModel ?? CommanderViewModel.shared
+        AuxWindow.closeHandlers[Self.windowID] = { FileOperationManager.shared.closeRequested() }
         AuxWindow.show(id: Self.windowID, title: "File Operation", size: NSSize(width: 640, height: 330),
                        minSize: NSSize(width: 560, height: 260), floating: true) {
             FileOperationProgressView(viewModel: vm)
@@ -210,10 +211,28 @@ final class FileOperationManager: ObservableObject {
 
     static let windowID = "fileop"
 
-    /// Closes the dialog after a failed job was looked at.
+    /// Closes the dialog after a failed job was looked at, and goes on with the queue.
     func dismissResult() {
-        if current == nil { outcome = .running }
-        hideDialog()
+        guard current == nil else { hideDialog(); return }
+        outcome = .running
+        if let next = queued.first {
+            queued.removeFirst()
+            run(next, showDialog: true)
+        } else {
+            hideDialog()
+        }
+    }
+
+    /// Esc or the title bar's close button: a running job goes to the background; a finished
+    /// one (error shown, password asked) is dismissed so the queue does not get stuck.
+    func closeRequested() {
+        if case .needsPassword = outcome, current == nil {
+            cancelPasswordRequest()
+        } else if current == nil {
+            dismissResult()
+        } else {
+            hideDialog()
+        }
     }
 
     // MARK: Run
@@ -415,7 +434,7 @@ struct FileOperationProgressView: View {
         }
         .padding(18)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .onExitCommand { manager.hideDialog() }
+        .onExitCommand { manager.closeRequested() }
     }
 
     @State private var lastTitle = ""

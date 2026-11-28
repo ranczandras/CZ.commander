@@ -89,7 +89,9 @@ public enum RemoteConnectionEngine {
         }
         let targetHost = profile.username.isEmpty ? profile.host : "\(profile.username)@\(profile.host)"
         sshArgs.append(targetHost)
-        sshArgs.append("ls -la \"\(remotePath)\"")
+        // Single-quoted for the remote shell: a folder name can never run as a command.
+        let quoted = "'" + remotePath.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        sshArgs.append("ls -la -- \(quoted)")
 
         let output = try ArchiveEngine.runCommand(executable: "/usr/bin/ssh", arguments: sshArgs)
         return parseUnixLsOutput(output, remoteBasePath: remotePath, connectionID: profile.id)

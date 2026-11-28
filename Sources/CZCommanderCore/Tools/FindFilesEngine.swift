@@ -455,7 +455,8 @@ public struct WildcardMaskMatcher: Sendable {
             if let rx = try? NSRegularExpression(pattern: trimmed, options: [.caseInsensitive]) {
                 self.includeRegexes = [rx]
             } else {
-                self.includeRegexes = []
+                // A broken regex matches nothing (an empty list would mean "everything").
+                self.includeRegexes = [try! NSRegularExpression(pattern: "(?!)")]
             }
             self.excludeRegexes = []
             return
@@ -487,12 +488,29 @@ public struct WildcardMaskMatcher: Sendable {
         return false
     }
 
+    /// Splits a mask list on `;`, `,` and spaces like Total Commander, but keeps a "quoted part"
+    /// whole, so `"* copy.jpg"` is one mask (unquoted it would be `*` + `copy.jpg` = everything).
+    static func tokenize(_ list: String) -> [String] {
+        var tokens: [String] = []
+        var current = ""
+        var quoted = false
+        for ch in list {
+            if ch == "\"" {
+                quoted.toggle()
+            } else if !quoted && (ch == ";" || ch == "," || ch == " ") {
+                if !current.isEmpty { tokens.append(current) }
+                current = ""
+            } else {
+                current.append(ch)
+            }
+        }
+        if !current.isEmpty { tokens.append(current) }
+        return tokens
+    }
+
     private static func compileWildcardList(_ listStr: String) -> [NSRegularExpression] {
         guard !listStr.isEmpty else { return [] }
-        let tokens = listStr
-            .components(separatedBy: CharacterSet(charactersIn: ";, "))
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
+        let tokens = tokenize(listStr)
 
         return tokens.compactMap { token in
             if token == "*.*" || token == "*" {

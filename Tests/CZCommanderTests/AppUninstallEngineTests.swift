@@ -226,7 +226,7 @@ final class AdminTrashScriptTests: XCTestCase {
         let script = AppUninstallEngine.adminTrashScript(
             ["/Applications/Taken.app", "/Library/Application Support/It's \"Mine\""], trash: trash, appName: "Taken",
             now: Date(timeIntervalSince1970: 0))
-        XCTAssertTrue(script.hasPrefix("do shell script \"/bin/mv -f '/Applications/Taken.app' '" + trash + "/Taken "))
+        XCTAssertTrue(script.hasPrefix("do shell script \"/bin/mv -n '/Applications/Taken.app' '" + trash + "/Taken "))
         XCTAssertTrue(script.contains("with administrator privileges"))
         XCTAssertTrue(script.contains(#"It'\\''s \"Mine\""#), script)
         let p = Process()

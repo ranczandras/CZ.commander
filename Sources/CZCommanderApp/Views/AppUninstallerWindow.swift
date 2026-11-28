@@ -197,7 +197,8 @@ final class AppUninstallerSession: ObservableObject {
             // 1. Quit the app (and wait for it).
             if isRunning(app) {
                 for running in NSWorkspace.shared.runningApplications
-                where running.bundleURL?.standardizedFileURL.path == app.path || running.bundleIdentifier == app.bundleID {
+                where running.bundleURL?.standardizedFileURL.path == app.path
+                    || (app.bundleID != nil && running.bundleIdentifier == app.bundleID) {
                     running.terminate()
                 }
                 for _ in 0..<40 where isRunning(app) {

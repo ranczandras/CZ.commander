@@ -230,7 +230,11 @@ public enum ArchiveEngine {
             var createdArchives: [String] = []
             for src in sourcePaths {
                 let baseName = ((src as NSString).lastPathComponent as NSString).deletingPathExtension
-                let singleArchive = (targetDir as NSString).appendingPathComponent("\(baseName).\(options.format.fileExtension)")
+                var singleArchive = (targetDir as NSString).appendingPathComponent("\(baseName).\(options.format.fileExtension)")
+                // a.txt and a.md both want a.zip: the second must not replace the first.
+                if createdArchives.contains(singleArchive) {
+                    singleArchive = FileSystemEngine.uniqueFilePath(for: singleArchive)
+                }
                 var singleOpt = options
                 singleOpt.separateArchivePerItem = false
                 let res = try packFiles(sourcePaths: [src], toArchivePath: singleArchive, options: singleOpt)
@@ -244,10 +248,11 @@ public enum ArchiveEngine {
             try fm.createDirectory(atPath: destDir, withIntermediateDirectories: true)
         }
 
-        // Remove existing archive if we are creating fresh
-        if fm.fileExists(atPath: archivePath) {
-            try? fm.removeItem(atPath: archivePath)
-        }
+        // Build next to the target under a temporary name; the old archive (if any) is replaced
+        // only after the new one is complete, so a failed pack never loses it.
+        let finalArchivePath = archivePath
+        let archivePath = (destDir as NSString).appendingPathComponent(".czpack-\(UUID().uuidString).\(options.format.fileExtension)")
+        defer { try? fm.removeItem(atPath: archivePath) }
 
         let commonBaseDir = (sourcePaths[0] as NSString).deletingLastPathComponent
         let relativeNames = sourcePaths.map { path -> String in
@@ -295,11 +300,19 @@ public enum ArchiveEngine {
             _ = try runCommand(executable: "/usr/bin/tar", arguments: args)
         }
 
-        if options.moveToArchive {
-            try FileSystemEngine.deleteItems(atPaths: sourcePaths, moveToTrash: false)
+        if fm.fileExists(atPath: finalArchivePath) {
+            _ = try fm.replaceItemAt(URL(fileURLWithPath: finalArchivePath), withItemAt: URL(fileURLWithPath: archivePath))
+        } else {
+            try fm.moveItem(atPath: archivePath, toPath: finalArchivePath)
         }
 
-        return [archivePath]
+        if options.moveToArchive {
+            // Only what really went in: without "recurse", zip stores a folder's name, not its files.
+            let packed = sourcePaths.filter { options.recurseSubdirectories || options.format != .zip || !TransferEngine.isDirectory($0) }
+            try FileSystemEngine.deleteItems(atPaths: packed, moveToTrash: true)
+        }
+
+        return [finalArchivePath]
     }
 
     // MARK: - Add Files to Existing Archive (F5 into open Archive)
@@ -423,6 +436,8 @@ public enum ArchiveEngine {
 
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        p.environment = toolEnvironment
+        p.standardInput = FileHandle.nullDevice
         var args = arguments
         if let i = args.firstIndex(of: "-xf") { args[i] = "-xvf" }
         p.arguments = args
@@ -608,6 +623,15 @@ public enum ArchiveEngine {
 
     // MARK: - Subprocess Runner
 
+    /// Environment for zip / tar / unzip: a UTF-8 locale, so accented names are printed as they
+    /// are (a Finder-launched app has no LANG, and bsdtar then escapes them as \\303\\241).
+    static var toolEnvironment: [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        env["LC_ALL"] = "en_US.UTF-8"
+        env["LANG"] = "en_US.UTF-8"
+        return env
+    }
+
     public static func runCommand(
         executable: String,
         arguments: [String],
@@ -620,14 +644,25 @@ public enum ArchiveEngine {
             process.currentDirectoryURL = URL(fileURLWithPath: dir)
         }
 
+        process.environment = toolEnvironment
+        process.standardInput = FileHandle.nullDevice
+
         let outPipe = Pipe()
         let errPipe = Pipe()
         process.standardOutput = outPipe
         process.standardError = errPipe
 
         try process.run()
+        // Both pipes are drained at once: a tool that fills stderr while we wait for stdout's
+        // end would otherwise block forever.
+        var errData = Data()
+        let errDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .utility).async {
+            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            errDone.signal()
+        }
         let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        errDone.wait()
         process.waitUntilExit()
 
         let outStr = String(data: outData, encoding: .utf8) ?? ""

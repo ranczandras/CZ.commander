@@ -687,7 +687,20 @@ public final class CommanderAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+        // Closing the main window must not kill a copy running in the background.
+        !FileOperationManager.shared.isBusy && !YouTubeDownloadManager.shared.hasActiveJobs
+    }
+
+    public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let copying = FileOperationManager.shared.isBusy
+        let downloading = YouTubeDownloadManager.shared.hasActiveJobs
+        guard copying || downloading else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = copying ? "A file operation is still running." : "A YouTube download is still running."
+        alert.informativeText = "Quitting now stops it halfway. Quit anyway?"
+        alert.addButton(withTitle: "Keep Running")
+        alert.addButton(withTitle: "Quit")
+        return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
     }
 
     public func applicationDidBecomeActive(_ notification: Notification) {
@@ -719,23 +732,6 @@ public final class CommanderKeyboardRouter {
     public func installMonitorsIfNeeded() {
         guard keyMonitor == nil else { return }
         MacFunctionKeyModeController.shared.enableStandardFunctionKeysForApp()
-        NotificationCenter.default.addObserver(
-            forName: NSApplication.didBecomeActiveNotification,
-            object: nil,
-            queue: .main
-        ) { _ in
-            MacFunctionKeyModeController.shared.enableStandardFunctionKeysForApp()
-            Task { @MainActor in
-                CommanderKeyboardRouter.shared.focusKeyCaptureView()
-            }
-        }
-        NotificationCenter.default.addObserver(
-            forName: NSApplication.willTerminateNotification,
-            object: nil,
-            queue: .main
-        ) { _ in
-            MacFunctionKeyModeController.shared.restoreSystemFunctionKeyMode()
-        }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
             guard let self = self else { return event }
             if self.processEvent(event) {

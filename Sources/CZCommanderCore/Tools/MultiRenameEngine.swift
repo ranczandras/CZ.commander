@@ -482,22 +482,34 @@ public enum MultiRenameEngine {
         let batchID = UUID().uuidString
         var tempMappings: [(originalPath: String, tempPath: String, finalPath: String)] = []
 
-        // Phase 1: Move all to unique temporary names so cyclic renames or case-only renames on APFS never collide
-        for (idx, row) in actionable.enumerated() {
-            let oldPath = row.item.fullPath
-            let dir = (oldPath as NSString).deletingLastPathComponent
-            let tempPath = (dir as NSString).appendingPathComponent(".tc_mrename_\(batchID)_\(idx)")
-            let finalPath = (dir as NSString).appendingPathComponent(row.proposedName)
-            try fm.moveItem(atPath: oldPath, toPath: tempPath)
-            tempMappings.append((oldPath, tempPath, finalPath))
+        var completed = 0
+        do {
+            // Phase 1: everything to unique temporary names, so cyclic renames (a<->b) and
+            // case-only renames on APFS never collide.
+            for (idx, row) in actionable.enumerated() {
+                let oldPath = row.item.fullPath
+                let dir = (oldPath as NSString).deletingLastPathComponent
+                let tempPath = (dir as NSString).appendingPathComponent(".tc_mrename_\(batchID)_\(idx)")
+                let finalPath = (dir as NSString).appendingPathComponent(row.proposedName)
+                try fm.moveItem(atPath: oldPath, toPath: tempPath)
+                tempMappings.append((oldPath, tempPath, finalPath))
+            }
+            // Phase 2: temporary names to the final ones.
+            for mapping in tempMappings {
+                try fm.moveItem(atPath: mapping.tempPath, toPath: mapping.finalPath)
+                completed += 1
+            }
+        } catch {
+            // Roll back: a failure halfway must not leave files under hidden temporary names.
+            for mapping in tempMappings.prefix(completed) {
+                try? fm.moveItem(atPath: mapping.finalPath, toPath: mapping.tempPath)
+            }
+            for mapping in tempMappings.reversed() {
+                try? fm.moveItem(atPath: mapping.tempPath, toPath: mapping.originalPath)
+            }
+            throw error
         }
-
-        // Phase 2: Move from temporary names to final target names
-        var completedPairs: [(String, String)] = []
-        for mapping in tempMappings {
-            try fm.moveItem(atPath: mapping.tempPath, toPath: mapping.finalPath)
-            completedPairs.append((mapping.originalPath, mapping.finalPath))
-        }
+        let completedPairs = tempMappings.map { ($0.originalPath, $0.finalPath) }
 
         return MultiRenameBatchRecord(timestamp: Date(), operations: completedPairs)
     }

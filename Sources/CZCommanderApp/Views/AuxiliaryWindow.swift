@@ -67,7 +67,13 @@ enum AuxWindow {
         window.makeKeyAndOrderFront(nil)
     }
 
+    /// What the title bar's close button does instead of a plain hide (per window).
+    static var closeHandlers: [String: () -> Void] = [:]
+
     static func hide(_ id: String) { windows[id]?.orderOut(nil) }
+    static func close(_ id: String) {
+        if let handler = closeHandlers[id] { handler() } else { hide(id) }
+    }
     static func isVisible(_ id: String) -> Bool { windows[id]?.isVisible ?? false }
     static func minimize(_ id: String) { windows[id]?.miniaturize(nil) }
 
@@ -94,7 +100,7 @@ struct AuxWindowTitleBar: View {
     var body: some View {
         ZStack {
             HStack(spacing: 7) {
-                button(Color(red: 1.0, green: 0.37, blue: 0.34), "xmark", "Hide") { AuxWindow.hide(id) }
+                button(Color(red: 1.0, green: 0.37, blue: 0.34), "xmark", "Hide") { AuxWindow.close(id) }
                 button(Color(red: 1.0, green: 0.74, blue: 0.18), "minus", "Minimize") { AuxWindow.minimize(id) }
                 button(Color(red: 0.16, green: 0.79, blue: 0.25), "arrow.up.left.and.arrow.down.right", "Zoom / restore") {
                     AuxWindow.toggleZoom(id)

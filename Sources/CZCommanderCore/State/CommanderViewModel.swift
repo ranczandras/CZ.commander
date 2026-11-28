@@ -364,7 +364,7 @@ public final class PanelController: ObservableObject {
         return displayedItems[cursorIndex]
     }
 
-    /// Returns all explicitly selected items, OR if none are selected, returns the currently focused item (or first real item if on `..`)
+    /// The selected items, or (none selected) the item under the cursor; empty on `..`.
     public var actionableItems: [FileItem] {
         let selected = displayedItems.filter {
             !$0.isParentDirectoryEntry && selectedItemIDs.contains($0.id)
@@ -372,12 +372,10 @@ public final class PanelController: ObservableObject {
         if !selected.isEmpty {
             return selected
         }
+        // On ".." nothing is meant (Total Commander does nothing there): never fall back to
+        // another file, F8 would then offer to delete something the user did not point at.
         if let focused = focusedItem, !focused.isParentDirectoryEntry {
             return [focused]
-        }
-        if let firstRealIdx = displayedItems.firstIndex(where: { !$0.isParentDirectoryEntry }) {
-            setCursor(to: firstRealIdx)
-            return [displayedItems[firstRealIdx]]
         }
         return []
     }
@@ -1520,7 +1518,16 @@ public final class CommanderViewModel: ObservableObject {
         return true
     }
 
+    /// FTP / SFTP panels list remote paths that look like local ones (`/Users/x/…`): file
+    /// operations there would act on this Mac's files of the same name, so they are refused.
+    private func refuseOnRemotePanel(_ panels: [PanelController]) -> Bool {
+        guard panels.contains(where: { if case .remote = $0.activeTab.vfsMode { return true }; return false }) else { return false }
+        statusBannerMessage = "Copy, move, rename and delete are not available on FTP / SFTP panels yet."
+        return true
+    }
+
     public func triggerF5Copy(inSameDirectory: Bool = false) {
+        if refuseOnRemotePanel([activePanel, inactivePanel]) { return }
         if !inSameDirectory, routeDropboxTransfer(isMove: false) { return }
         let items = activePanel.actionableItems
         guard !items.isEmpty else {
@@ -1532,6 +1539,7 @@ public final class CommanderViewModel: ObservableObject {
     }
 
     public func triggerF6Move(inlineRename: Bool = false) {
+        if refuseOnRemotePanel(inlineRename ? [activePanel] : [activePanel, inactivePanel]) { return }
         if inlineRename {
             guard let target = activePanel.actionableItems.first else { return }
             activePanel.inlineRenameItemID = target.id
@@ -1556,6 +1564,7 @@ public final class CommanderViewModel: ObservableObject {
         let newName = activePanel.inlineRenameText.trimmingCharacters(in: .whitespacesAndNewlines)
         activePanel.inlineRenameItemID = nil
         guard !newName.isEmpty && newName != item.name else { return }
+        if refuseOnRemotePanel([activePanel]) { return }
 
         if let from = DropboxLocation(fullPath: item.fullPath), let folder = activePanel.dropboxLocation {
             let panel = activePanel
@@ -1588,6 +1597,7 @@ public final class CommanderViewModel: ObservableObject {
 
     /// F8 / Delete: asks for confirmation first (Total Commander style), see `performDelete`.
     public func triggerF8Delete(permanent: Bool = false, secureWipe: Bool = false) {
+        if refuseOnRemotePanel([activePanel]) { return }
         let items = activePanel.dropboxLocation == nil ? activePanel.actionableItems : transferableItems
         guard !items.isEmpty else {
             statusBannerMessage = "No item selected to delete!"
@@ -1598,7 +1608,7 @@ public final class CommanderViewModel: ObservableObject {
 
     /// Deletes the confirmed items (trash, permanent, or secure wipe; archive entries in archive mode).
     public func performDelete(items: [FileItem], permanent: Bool = false, secureWipe: Bool = false) {
-        guard !items.isEmpty else { return }
+        guard !items.isEmpty, !refuseOnRemotePanel([activePanel]) else { return }
 
         if activePanel.dropboxLocation != nil {
             let panel = activePanel

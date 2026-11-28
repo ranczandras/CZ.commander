@@ -69,6 +69,8 @@ public enum DirectorySyncEngine {
         let leftMap = collectRelativeFileMap(root: stdLeft, recursive: options.includeSubdirs, matcher: matcher)
         let rightMap = collectRelativeFileMap(root: stdRight, recursive: options.includeSubdirs, matcher: matcher)
 
+        // Keys are case- and normalization-folded (APFS / HFS+ treat Foo.txt and foo.txt as one
+        // file); the entry keeps the real relative path of the side that has it.
         let allKeys = Set(leftMap.keys).union(rightMap.keys).sorted {
             $0.localizedStandardCompare($1) == .orderedAscending
         }
@@ -76,9 +78,12 @@ public enum DirectorySyncEngine {
         var entries: [SyncComparisonEntry] = []
         entries.reserveCapacity(allKeys.count)
 
-        for relPath in allKeys {
-            let lItem = leftMap[relPath]
-            let rItem = rightMap[relPath]
+        for key in allKeys {
+            let lEntry = leftMap[key]
+            let rEntry = rightMap[key]
+            let lItem = lEntry?.item
+            let rItem = rEntry?.item
+            let relPath = lEntry?.rel ?? rEntry?.rel ?? key
             let direction = determineDirection(
                 left: lItem,
                 right: rItem,
@@ -98,24 +103,45 @@ public enum DirectorySyncEngine {
         return entries
     }
 
+    /// Copies `source` over `target`: the copy is made under a temporary name first, and the old
+    /// target is replaced only once the copy is complete (a failed copy leaves it untouched).
+    static func replaceByCopy(from source: String, to target: String) throws {
+        let fm = FileManager.default
+        let dir = (target as NSString).deletingLastPathComponent
+        let temp = (dir as NSString).appendingPathComponent(".czsync-\(UUID().uuidString)")
+        do {
+            try fm.copyItem(atPath: source, toPath: temp)
+            if fm.fileExists(atPath: target) {
+                FileSystemEngine.unlockForReplace(atPath: target)
+                _ = try fm.replaceItemAt(URL(fileURLWithPath: target), withItemAt: URL(fileURLWithPath: temp))
+            } else {
+                try fm.moveItem(atPath: temp, toPath: target)
+            }
+        } catch {
+            try? fm.removeItem(atPath: temp)
+            throw error
+        }
+    }
+
     private static func collectRelativeFileMap(
         root: String,
         recursive: Bool,
         matcher: WildcardMaskMatcher
-    ) -> [String: FileItem] {
-        var map: [String: FileItem] = [:]
+    ) -> [String: (rel: String, item: FileItem)] {
+        var map: [String: (rel: String, item: FileItem)] = [:]
+        func key(_ rel: String) -> String { rel.precomposedStringWithCanonicalMapping.lowercased() }
         if recursive {
             let items = FileSystemEngine.listBranchView(at: root, showHidden: false)
             for item in items where !item.isParentDirectoryEntry && !item.isDirectory {
                 if matcher.matches(item.name), let rel = item.relativeDisplayPath {
-                    map[rel] = item
+                    map[key(rel)] = (rel, item)
                 }
             }
         } else {
             if let items = try? FileSystemEngine.listDirectory(at: root, showHidden: false, includeParentEntry: false) {
                 for item in items where !item.isDirectory {
                     if matcher.matches(item.name) {
-                        map[item.name] = item
+                        map[key(item.name)] = (item.name, item)
                     }
                 }
             }
@@ -200,10 +226,7 @@ public enum DirectorySyncEngine {
                 if !fm.fileExists(atPath: parentDir) {
                     try fm.createDirectory(atPath: parentDir, withIntermediateDirectories: true)
                 }
-                if fm.fileExists(atPath: rightTarget) {
-                    try FileSystemEngine.removeExistingUnlockingIfNeeded(atPath: rightTarget)
-                }
-                try fm.copyItem(atPath: lItem.fullPath, toPath: rightTarget)
+                try replaceByCopy(from: lItem.fullPath, to: rightTarget)
                 if let attrs = try? fm.attributesOfItem(atPath: lItem.fullPath),
                    let mod = attrs[.modificationDate] {
                     try? fm.setAttributes([.modificationDate: mod], ofItemAtPath: rightTarget)
@@ -217,10 +240,7 @@ public enum DirectorySyncEngine {
                 if !fm.fileExists(atPath: parentDir) {
                     try fm.createDirectory(atPath: parentDir, withIntermediateDirectories: true)
                 }
-                if fm.fileExists(atPath: leftTarget) {
-                    try FileSystemEngine.removeExistingUnlockingIfNeeded(atPath: leftTarget)
-                }
-                try fm.copyItem(atPath: rItem.fullPath, toPath: leftTarget)
+                try replaceByCopy(from: rItem.fullPath, to: leftTarget)
                 if let attrs = try? fm.attributesOfItem(atPath: rItem.fullPath),
                    let mod = attrs[.modificationDate] {
                     try? fm.setAttributes([.modificationDate: mod], ofItemAtPath: leftTarget)

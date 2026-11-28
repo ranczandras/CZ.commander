@@ -153,6 +153,12 @@ final class TransferReporter {
 
 public enum TransferEngine {
 
+    /// A real folder (symlinks are not followed).
+    static func isDirectory(_ path: String) -> Bool {
+        var st = stat()
+        return lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
+    }
+
     // copyfile.h values (defined here: several are macros Swift does not import).
     static let cfACL: UInt32 = 1 << 0
     static let cfStat: UInt32 = 1 << 1
@@ -192,6 +198,12 @@ public enum TransferEngine {
         struct Top { let src: String; var dst: String; let rename: Bool }
         var tops: [Top] = []
         var created: [String] = []
+        // A folder cannot go into itself or one of its own subfolders (it would copy forever).
+        let destStd = (destDir as NSString).standardizingPath + "/"
+        if let inside = sources.first(where: { destStd.hasPrefix(($0 as NSString).standardizingPath + "/") }) {
+            throw NSError(domain: "CZCommander", code: 22, userInfo: [NSLocalizedDescriptionKey:
+                "\"\((inside as NSString).lastPathComponent)\" cannot be copied or moved into itself."])
+        }
         for src in sources {
             let name = FileSystemEngine.transformFileName((src as NSString).lastPathComponent, withMask: options.targetMask)
             var dst = (destDir as NSString).appendingPathComponent(name)
@@ -199,7 +211,10 @@ public enum TransferEngine {
                 if isMove { created.append(dst); continue }
                 dst = FileSystemEngine.uniqueFilePath(for: dst)
             }
-            let rename = isMove && device(of: src) == destDevice && destDevice != nil
+            // Same-volume move = rename, except a folder onto an existing folder: that is merged
+            // (like a copy), never replaced, so files only in the target stay.
+            var rename = isMove && device(of: src) == destDevice && destDevice != nil
+            if rename && isDirectory(src) && isDirectory(dst) { rename = false }
             tops.append(Top(src: src, dst: dst, rename: rename))
         }
 
@@ -344,7 +359,8 @@ public enum TransferEngine {
             if !fm.fileExists(atPath: target) {
                 try fm.createDirectory(atPath: target, withIntermediateDirectories: false)
             }
-            let children = (try? fm.contentsOfDirectory(atPath: src))?.sorted() ?? []
+            // An unreadable folder is an error, never an "empty" copy (a move would then delete it).
+            let children = try fm.contentsOfDirectory(atPath: src).sorted()
             for child in children {
                 _ = try copyTree(src: (src as NSString).appendingPathComponent(child),
                                  dst: (target as NSString).appendingPathComponent(child),

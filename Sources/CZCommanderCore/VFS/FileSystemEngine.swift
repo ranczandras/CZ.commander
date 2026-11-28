@@ -538,14 +538,15 @@ public enum FileSystemEngine {
     ) throws {
         let fm = FileManager.default
         for path in paths {
-            // Clear immutable flag if present
-            chflags(path, 0)
+            // Clear the immutable flag if present (of a link itself, never its target).
+            lchflags(path, 0)
             if moveToTrash && !secureWipe {
-                let url = URL(fileURLWithPath: path)
+                // No silent fallback to a permanent delete: the user asked for the Trash.
                 do {
-                    try fm.trashItem(at: url, resultingItemURL: nil)
+                    try fm.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: nil)
                 } catch {
-                    try removeExistingUnlockingIfNeeded(atPath: path)
+                    throw NSError(domain: "CZCommander", code: 1, userInfo: [NSLocalizedDescriptionKey:
+                        "\"\((path as NSString).lastPathComponent)\" cannot be moved to the Trash here (\(error.localizedDescription)). Use Shift+F8 to delete it permanently."])
                 }
             } else {
                 if secureWipe {
@@ -580,9 +581,16 @@ public enum FileSystemEngine {
         }
     }
 
+    /// Clears a locked flag / read-only mode so the item can be replaced (links themselves only).
+    public static func unlockForReplace(atPath path: String) {
+        lchflags(path, 0)
+        lchmod(path, 0o700)
+    }
+
     public static func removeExistingUnlockingIfNeeded(atPath path: String) throws {
-        chflags(path, 0)
-        chmod(path, 0o700)
+        // l-variants: unlocking a symlink must not touch the file it points to.
+        lchflags(path, 0)
+        lchmod(path, 0o700)
         try FileManager.default.removeItem(atPath: path)
     }
 
@@ -614,6 +622,8 @@ public enum FileSystemEngine {
         // Unlock first if we need to modify attributes
         var currentStat = stat()
         let hasStat = lstat(path, &currentStat) == 0
+        // chmod/chflags/setAttributes follow links: a link inside the tree would change its target.
+        if hasStat && (currentStat.st_mode & S_IFMT) == S_IFLNK { return }
         if hasStat && (currentStat.st_flags & UInt32(UF_IMMUTABLE)) != 0 {
             chflags(path, currentStat.st_flags & ~UInt32(UF_IMMUTABLE))
         }
@@ -731,30 +741,29 @@ public enum FileSystemEngine {
 
     // MARK: - Helpers
 
+    // Panels list folders on background threads at the same time: the caches (and the
+    // non-reentrant getpwuid / getgrgid) are used under one lock.
     nonisolated(unsafe) private static var uidCache: [uid_t: String] = [:]
     nonisolated(unsafe) private static var gidCache: [gid_t: String] = [:]
+    private static let nameCacheLock = NSLock()
 
     private static func userName(forUID uid: uid_t) -> String {
-        if let cached = uidCache[uid] { return cached }
-        let name: String
-        if let pw = getpwuid(uid), let cStr = pw.pointee.pw_name {
-            name = String(cString: cStr)
-        } else {
-            name = "\(uid)"
+        nameCacheLock.withLock {
+            if let cached = uidCache[uid] { return cached }
+            var name = "\(uid)"
+            if let pw = getpwuid(uid), let cStr = pw.pointee.pw_name { name = String(cString: cStr) }
+            uidCache[uid] = name
+            return name
         }
-        uidCache[uid] = name
-        return name
     }
 
     private static func groupName(forGID gid: gid_t) -> String {
-        if let cached = gidCache[gid] { return cached }
-        let name: String
-        if let gr = getgrgid(gid), let cStr = gr.pointee.gr_name {
-            name = String(cString: cStr)
-        } else {
-            name = "\(gid)"
+        nameCacheLock.withLock {
+            if let cached = gidCache[gid] { return cached }
+            var name = "\(gid)"
+            if let gr = getgrgid(gid), let cStr = gr.pointee.gr_name { name = String(cString: cStr) }
+            gidCache[gid] = name
+            return name
         }
-        gidCache[gid] = name
-        return name
     }
 }
