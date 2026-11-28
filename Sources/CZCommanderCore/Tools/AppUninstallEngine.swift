@@ -231,7 +231,9 @@ public enum AppUninstallEngine {
         func quoted(_ p: String) -> String {
             "POSIX file \"" + p.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
         }
-        return "tell application \"Finder\" to delete {" + paths.map(quoted).joined(separator: ", ") + "}"
+        // Finder comes to the front first: its password / Touch ID prompt only reads the
+        // fingerprint while it is the active window.
+        return "tell application \"Finder\"\nactivate\ndelete {" + paths.map(quoted).joined(separator: ", ") + "}\nend tell"
     }
 
     /// osascript error when the user has not allowed CZ.commander to control Finder.

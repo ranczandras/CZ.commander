@@ -202,7 +202,7 @@ final class AppUninstallVendorTests: XCTestCase {
 final class FinderTrashScriptTests: XCTestCase {
     func testScriptEscapesQuotesAndBackslashes() throws {
         let script = AppUninstallEngine.finderDeleteScript(["/Applications/My \"Best\" App.app", "/tmp/a\\b"])
-        XCTAssertEqual(script, #"tell application "Finder" to delete {POSIX file "/Applications/My \"Best\" App.app", POSIX file "/tmp/a\\b"}"#)
+        XCTAssertEqual(script, "tell application \"Finder\"\nactivate\n" + #"delete {POSIX file "/Applications/My \"Best\" App.app", POSIX file "/tmp/a\\b"}"# + "\nend tell")
         // osascript must accept it (compile only, nothing runs).
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/osacompile")
