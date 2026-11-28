@@ -108,6 +108,7 @@ public struct FilePanelView: View {
             // Slow double click: rename, unless a real double click follows
             let panel = self.panel
             gridRenameTimer.schedule(after: NSEvent.doubleClickInterval) {
+                guard panel.focusedItem?.id == item.id else { return }
                 panel.beginInlineRename(itemID: item.id)
             }
         }

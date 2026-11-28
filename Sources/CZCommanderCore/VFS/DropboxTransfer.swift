@@ -78,7 +78,7 @@ public enum DropboxTransfer {
         try await withThrowingTaskGroup(of: Void.self) { group in
             var running = 0
             for (index, file) in files.enumerated() {
-                try parallel.checkpoint()
+                try await parallel.checkpoint()
                 var target = (localDir as NSString).appendingPathComponent(file.relativePath)
 
                 // The file exists already: ask (or follow the chosen "… All" answer / policy).
@@ -141,6 +141,9 @@ public enum DropboxTransfer {
             var offset = (try? fm.attributesOfItem(atPath: part)[.size] as? NSNumber)?.int64Value ?? 0
             if offset > file.size { try? fm.removeItem(atPath: part); offset = 0 }
             if !fm.fileExists(atPath: part) { fm.createFile(atPath: part, contents: nil) }
+            // Cancelled right before the rename last time: the part file is already complete
+            // (asking for "bytes=size-" would get a 416 error on every run).
+            if offset == file.size && file.size > 0 { break }
 
             var request: URLRequest
             switch file.location {
@@ -171,8 +174,12 @@ public enum DropboxTransfer {
                 try await Task.sleep(nanoseconds: UInt64(attempt) * 2_000_000_000)
             }
         }
-        if fm.fileExists(atPath: target) { try? fm.removeItem(atPath: target) }
-        try fm.moveItem(atPath: part, toPath: target)
+        // The old target (overwrite was chosen) is replaced in one step, never removed first.
+        if fm.fileExists(atPath: target) {
+            _ = try fm.replaceItemAt(URL(fileURLWithPath: target), withItemAt: URL(fileURLWithPath: part))
+        } else {
+            try fm.moveItem(atPath: part, toPath: target)
+        }
         if let modified = file.modified {
             try? fm.setAttributes([.modificationDate: modified], ofItemAtPath: target)
         }
@@ -232,7 +239,7 @@ public enum DropboxTransfer {
 
         var createdFolders = Set<String>()
         for folder in folders {
-            try checkpoint(control, reporter)
+            try await checkpoint(control, reporter)
             do {
                 try await client.createFolder(folder)
                 createdFolders.insert(folder.token)
@@ -257,7 +264,7 @@ public enum DropboxTransfer {
         try await withThrowingTaskGroup(of: Void.self) { group in
             var running = 0
             for (index, file) in files.enumerated() {
-                try parallel.checkpoint()
+                try await parallel.checkpoint()
                 var mode = "add"
                 var autorename = false
                 if let found = await existingEntry(file.remote), !found.isFolder {
@@ -328,7 +335,7 @@ public enum DropboxTransfer {
         var sessionID: String?
         while offset < size {
             if let control {
-                guard control.checkpoint() else { throw TransferCancelledError() }
+                guard await control.waitWhilePaused() else { throw TransferCancelledError() }
             }
             if Task.isCancelled { throw TransferCancelledError() }
             guard let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty else { break }
@@ -381,7 +388,7 @@ public enum DropboxTransfer {
         let reporter = TransferReporter(handler: progress)
         reporter.progress.totalFiles = items.count
         for item in items {
-            try checkpoint(control, reporter)
+            try await checkpoint(control, reporter)
             let target = destination.appending(item.name)
             reporter.progress.currentFileName = item.name
             reporter.progress.currentSourcePath = item.location.displayPath
@@ -395,10 +402,10 @@ public enum DropboxTransfer {
 
     // MARK: Helpers
 
-    static func checkpoint(_ control: TransferControl?, _ reporter: TransferReporter) throws {
+    static func checkpoint(_ control: TransferControl?, _ reporter: TransferReporter) async throws {
         guard let control else { return }
         if control.isPaused { reporter.notePaused(true); reporter.emit(force: true) }
-        let ok = control.checkpoint()
+        let ok = await control.waitWhilePaused()
         reporter.notePaused(false)
         if !ok { throw TransferCancelledError() }
     }
@@ -499,12 +506,12 @@ final class ParallelProgress: @unchecked Sendable {
     }
 
     /// Waits while paused; throws when cancelled.
-    func checkpoint() throws {
+    func checkpoint() async throws {
         guard let control else { return }
         if control.isPaused {
             lock.withLock { reporter.notePaused(true); reporter.emit(force: true) }
         }
-        let ok = control.checkpoint()
+        let ok = await control.waitWhilePaused()
         lock.withLock { reporter.notePaused(false) }
         if !ok { throw TransferCancelledError() }
     }
@@ -543,6 +550,8 @@ final class StreamingDownload: NSObject, URLSessionDataDelegate, @unchecked Send
     private var continuation: CheckedContinuation<Void, Error>?
     private var status = 0
     private var errorBody = Data()
+    /// Writing to disk failed (disk full …): reported as that error, not as "cancelled".
+    private var writeError: Error?
     private let lock = NSLock()
 
     private init(handle: FileHandle, startOffset: Int64, onProgress: @escaping (Int64) -> Void) {
@@ -610,6 +619,7 @@ final class StreamingDownload: NSObject, URLSessionDataDelegate, @unchecked Send
             written += Int64(data.count)
             onProgress(written)
         } catch {
+            writeError = error
             dataTask.cancel()
         }
     }
@@ -619,7 +629,9 @@ final class StreamingDownload: NSObject, URLSessionDataDelegate, @unchecked Send
         let cont = continuation
         continuation = nil
         lock.unlock()
-        if let error {
+        if let writeError {
+            cont?.resume(throwing: writeError)
+        } else if let error {
             if (error as NSError).code == NSURLErrorCancelled {
                 cont?.resume(throwing: TransferCancelledError())
             } else {

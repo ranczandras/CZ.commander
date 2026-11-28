@@ -680,7 +680,7 @@ public enum FileSystemEngine {
 
     public static func loadDescriptionMap(inDirectory directoryPath: String) -> [String: String] {
         let descFile = (directoryPath as NSString).appendingPathComponent("descript.ion")
-        guard let content = try? String(contentsOfFile: descFile, encoding: .utf8) else {
+        guard let data = FileManager.default.contents(atPath: descFile), let content = decodeDescriptionFile(data) else {
             return [:]
         }
         var map: [String: String] = [:]
@@ -704,6 +704,16 @@ public enum FileSystemEngine {
             }
         }
         return map
+    }
+
+    /// descript.ion written by Total Commander on Windows is ANSI (cp1250 for Central Europe),
+    /// not UTF-8. Reading it as UTF-8 only would give an empty map, and saving one comment would
+    /// then wipe all the others.
+    static func decodeDescriptionFile(_ data: Data) -> String? {
+        if let s = String(data: data, encoding: .utf8) { return s }
+        let cp1250 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+            CFStringEncoding(CFStringEncodings.windowsLatin2.rawValue)))
+        return String(data: data, encoding: cp1250) ?? String(data: data, encoding: .windowsCP1252)
     }
 
     public static func setDescriptionComment(

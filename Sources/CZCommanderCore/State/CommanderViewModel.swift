@@ -801,6 +801,8 @@ public final class PanelController: ObservableObject {
                     }
                 }
                 let finalBytes = total
+                // Cancelled meanwhile (a new count or another folder): its result is stale.
+                if Task.isCancelled { return }
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     self.sizeCalculationTasks.removeValue(forKey: folderPath)

@@ -92,6 +92,15 @@ public final class TransferControl: @unchecked Sendable {
     }
 
     /// Waits while paused. Returns false when the transfer was cancelled.
+    /// Async variant for Swift-concurrency code: waits by sleeping, so a paused Dropbox job does
+    /// not hold cooperative threads (several paused jobs would stall every other task).
+    public func waitWhilePaused() async -> Bool {
+        while isPaused && !isCancelled {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        return !isCancelled
+    }
+
     public func checkpoint() -> Bool {
         condition.lock()
         while paused && !cancelled { condition.wait() }

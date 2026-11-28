@@ -468,11 +468,13 @@ public enum CompareByContentEngine {
         var mismatches: [BinaryDiffMismatch] = []
         var rows: [SideBySideDiffRow] = []
 
-        let lBytes = Array(leftData)
-        let rBytes = Array(rightData)
+        let bytesPerRow = 16
+        // Only the first 2000 rows are shown: copy just those bytes (not two whole 8 GB images).
+        let shown = 2000 * bytesPerRow
+        let lBytes = Array(leftData.prefix(shown))
+        let rBytes = Array(rightData.prefix(shown))
         let maxLen = max(lBytes.count, rBytes.count)
 
-        let bytesPerRow = 16
         let totalRows = min(2000, (maxLen + bytesPerRow - 1) / bytesPerRow)
 
         for rowIdx in 0..<totalRows {
