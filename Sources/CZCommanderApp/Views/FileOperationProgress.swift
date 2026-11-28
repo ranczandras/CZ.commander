@@ -381,7 +381,7 @@ struct FileOperationProgressView: View {
             HStack(spacing: 6) {
                 Button("Skip") { manager.answer(.skip) }
                 Button("Skip All") { manager.answer(.skipAll) }
-                    .help("Keep every file that already exists; copy only what is missing")
+                    .help("Skip every file that already exists with the same size; overwrite the ones whose size differs (broken or changed); copy what is missing")
                 Button("Rename") { manager.answer(.rename) }
                     .help("Keep both: the copy gets a new name")
                 Button("Rename All") { manager.answer(.renameAll) }

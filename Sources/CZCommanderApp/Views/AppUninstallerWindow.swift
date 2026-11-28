@@ -233,11 +233,20 @@ final class AppUninstallerSession: ObservableObject {
                 // asks for the administrator password itself and may remove apps.
                 let left = urls.map(\.path).filter { FileManager.default.fileExists(atPath: $0) || AppUninstallEngine.isSymlinkPath($0) }
                 if !left.isEmpty {
-                    phase = .working("Asking Finder to move it to the Trash (it may ask for your password)…")
-                    let finderError = await Task.detached { AppUninstallEngine.trashWithFinder(left) }.value
-                    if let finderError {
-                        automationDenied = AppUninstallEngine.isAutomationDenied(finderError)
-                        failures.append(automationDenied ? "CZ.commander may not control Finder." : finderError)
+                    // System authentication (Touch ID or password) first; Finder as the fallback.
+                    phase = .working("Waiting for your Touch ID or administrator password…")
+                    let name = app.name
+                    let adminError = await Task.detached { AppUninstallEngine.trashAsAdministrator(left, appName: name) }.value
+                    if adminError == "cancelled" {
+                        failures.append("Cancelled at the administrator prompt.")
+                    } else if adminError != nil {
+                        let still = left.filter { FileManager.default.fileExists(atPath: $0) || AppUninstallEngine.isSymlinkPath($0) }
+                        phase = .working("Asking Finder to move it to the Trash (it may ask for your password)…")
+                        let finderError = await Task.detached { AppUninstallEngine.trashWithFinder(still) }.value
+                        if let finderError {
+                            automationDenied = AppUninstallEngine.isAutomationDenied(finderError)
+                            failures.append(automationDenied ? "CZ.commander may not control Finder." : finderError)
+                        }
                     }
                 }
             }

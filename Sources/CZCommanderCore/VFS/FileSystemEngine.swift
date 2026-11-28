@@ -16,7 +16,7 @@ public enum OverwritePolicy: String, CaseIterable, Codable, Sendable {
         case .overwriteAll:
             return "Overwrite all"
         case .skipAll:
-            return "Skip all"
+            return "Skip all existing (same size), overwrite different size"
         case .overwriteOlder:
             return "Overwrite all older"
         case .autoRenameSource:

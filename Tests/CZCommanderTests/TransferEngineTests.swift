@@ -264,3 +264,29 @@ final class SizeCounterTests: XCTestCase {
         XCTAssertEqual(final.bytes, 357)
     }
 }
+
+final class SkipIdenticalTests: XCTestCase {
+    func testSkipsSameSizeOverwritesDifferent() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("czc-ident-\(UUID().uuidString)").path
+        defer { try? fm.removeItem(atPath: root) }
+        for d in ["src", "dst"] { try fm.createDirectory(atPath: root + "/" + d, withIntermediateDirectories: true) }
+        fm.createFile(atPath: root + "/src/same.bin", contents: Data("AAAA".utf8))
+        fm.createFile(atPath: root + "/dst/same.bin", contents: Data("BBBB".utf8))      // same size: kept
+        fm.createFile(atPath: root + "/src/broken.bin", contents: Data("COMPLETE".utf8))
+        fm.createFile(atPath: root + "/dst/broken.bin", contents: Data("COMP".utf8))    // shorter: overwritten
+        fm.createFile(atPath: root + "/src/new.bin", contents: Data("N".utf8))
+        let control = TransferControl()
+        var asked = 0
+        control.conflictResolver = { _ in asked += 1; return .skipAll }
+        var last = FileOperationProgress()
+        try TransferEngine.copyOrMove(sources: ["same.bin", "broken.bin", "new.bin"].map { root + "/src/" + $0 },
+                                      to: root + "/dst", isMove: false,
+                                      options: FileOperationOptions(overwritePolicy: .ask), control: control) { last = $0 }
+        XCTAssertEqual(asked, 1, "asked once, then the answer holds")
+        XCTAssertEqual(try String(contentsOfFile: root + "/dst/same.bin", encoding: .utf8), "BBBB")
+        XCTAssertEqual(try String(contentsOfFile: root + "/dst/broken.bin", encoding: .utf8), "COMPLETE")
+        XCTAssertEqual(try String(contentsOfFile: root + "/dst/new.bin", encoding: .utf8), "N")
+        XCTAssertEqual(last.skippedFiles, 1)
+    }
+}

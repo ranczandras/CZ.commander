@@ -7,6 +7,8 @@ import Foundation
 
 public enum DropboxTransfer {
     static let chunkSize = 8 * 1024 * 1024
+    /// Files transferred at the same time (well within Dropbox's limits).
+    static let parallelTransfers = 4
 
     struct RemoteFile {
         let location: DropboxLocation
@@ -70,46 +72,54 @@ public enum DropboxTransfer {
         for rel in folders {
             try fm.createDirectory(atPath: (localDir as NSString).appendingPathComponent(rel), withIntermediateDirectories: true)
         }
-        for file in files {
-            try checkpoint(control, reporter)
-            var target = (localDir as NSString).appendingPathComponent(file.relativePath)
-            reporter.progress.currentFileName = (file.relativePath as NSString).lastPathComponent
-            reporter.progress.currentSourcePath = file.location.displayPath
-            reporter.progress.currentDestinationPath = target
-            reporter.progress.currentFileBytes = 0
-            reporter.progress.currentFileTotal = file.size
-            reporter.emit()
+        // 3. Files, up to `parallelTransfers` at once. Questions ("File exists") come one by one
+        // before a file starts; the downloads themselves overlap.
+        let parallel = ParallelProgress(reporter: reporter, control: control)
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            var running = 0
+            for (index, file) in files.enumerated() {
+                try parallel.checkpoint()
+                var target = (localDir as NSString).appendingPathComponent(file.relativePath)
 
-            // The file exists already: ask (or follow the chosen "… All" answer / policy).
-            if let attrs = try? fm.attributesOfItem(atPath: target) {
-                let conflict = TransferConflict(
-                    sourceName: (file.relativePath as NSString).lastPathComponent, sourcePath: file.location.displayPath,
-                    sourceSize: file.size, sourceDate: file.modified, targetPath: target,
-                    targetSize: (attrs[.size] as? NSNumber)?.int64Value, targetDate: attrs[.modificationDate] as? Date)
-                let action = (control ?? TransferControl()).decide(conflict, policy: options.overwritePolicy)
-                switch action {
-                case .cancel:
-                    throw TransferCancelledError()
-                case .skip:
-                    reporter.progress.processedBytes += file.size
-                    reporter.progress.processedFiles += 1
-                    reporter.progress.skippedFiles += 1
-                    reporter.emit()
-                    continue
-                case .renameCopy:
-                    target = FileSystemEngine.uniqueFilePath(for: target)
-                    reporter.progress.currentDestinationPath = target
-                case .renameExisting:
-                    try fm.moveItem(atPath: target, toPath: FileSystemEngine.uniqueFilePath(for: target))
-                case .overwrite:
-                    // A leftover part file belongs to the old target: start fresh.
-                    try? fm.removeItem(atPath: target + ".czpart")
+                // The file exists already: ask (or follow the chosen "… All" answer / policy).
+                if let attrs = try? fm.attributesOfItem(atPath: target) {
+                    let conflict = TransferConflict(
+                        sourceName: (file.relativePath as NSString).lastPathComponent, sourcePath: file.location.displayPath,
+                        sourceSize: file.size, sourceDate: file.modified, targetPath: target,
+                        targetSize: (attrs[.size] as? NSNumber)?.int64Value, targetDate: attrs[.modificationDate] as? Date)
+                    switch (control ?? TransferControl()).decide(conflict, policy: options.overwritePolicy) {
+                    case .cancel:
+                        throw TransferCancelledError()
+                    case .skip:
+                        parallel.skip(size: file.size)
+                        continue
+                    case .renameCopy:
+                        target = FileSystemEngine.uniqueFilePath(for: target)
+                    case .renameExisting:
+                        try fm.moveItem(atPath: target, toPath: FileSystemEngine.uniqueFilePath(for: target))
+                    case .overwrite:
+                        // A leftover part file belongs to the old target: start fresh.
+                        try? fm.removeItem(atPath: target + ".czpart")
+                    }
                 }
+                try fm.createDirectory(atPath: (target as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+
+                if running >= parallelTransfers {
+                    try await group.next()
+                    running -= 1
+                }
+                let finalTarget = target
+                parallel.begin(index, name: (file.relativePath as NSString).lastPathComponent,
+                               source: file.location.displayPath, target: finalTarget, total: file.size)
+                group.addTask {
+                    try await downloadFile(file, to: finalTarget, client: client, control: control) { written in
+                        parallel.written(index, written)
+                    }
+                    parallel.finish(index, size: file.size)
+                }
+                running += 1
             }
-            try fm.createDirectory(atPath: (target as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-            try await downloadFile(file, to: target, client: client, control: control, reporter: reporter)
-            reporter.progress.processedFiles += 1
-            reporter.emit()
+            try await group.waitForAll()
         }
         reporter.progress.currentFileName = ""
         reporter.emit(force: true)
@@ -117,10 +127,9 @@ public enum DropboxTransfer {
     }
 
     static func downloadFile(_ file: RemoteFile, to target: String, client: DropboxClient,
-                             control: TransferControl?, reporter: TransferReporter) async throws {
+                             control: TransferControl?, onBytes: @escaping @Sendable (Int64) -> Void) async throws {
         let fm = FileManager.default
         let part = target + ".czpart"
-        let base = reporter.progress.processedBytes
         var attempt = 0
         while true {
             var offset = (try? fm.attributesOfItem(atPath: part)[.size] as? NSNumber)?.int64Value ?? 0
@@ -144,12 +153,7 @@ public enum DropboxTransfer {
 
             do {
                 try await StreamingDownload.run(request: request, appendingTo: part, startOffset: offset,
-                                                session: client.session, control: control) { written in
-                    reporter.progress.currentFileBytes = written
-                    reporter.progress.processedBytes = base + written
-                    if control?.isPaused == true { reporter.notePaused(true) } else { reporter.notePaused(false) }
-                    reporter.emit()
-                }
+                                                session: client.session, control: control, onProgress: onBytes)
                 break
             } catch let e as TransferCancelledError {
                 throw e  // the .czpart stays for the next run
@@ -166,7 +170,7 @@ public enum DropboxTransfer {
         if let modified = file.modified {
             try? fm.setAttributes([.modificationDate: modified], ofItemAtPath: target)
         }
-        reporter.progress.processedBytes = base + file.size
+        onBytes(file.size)
     }
 
     // MARK: Upload
@@ -220,58 +224,81 @@ public enum DropboxTransfer {
         reporter.progress.isScanning = false
         reporter.emit(force: true)
 
+        var createdFolders = Set<String>()
         for folder in folders {
             try checkpoint(control, reporter)
-            do { try await client.createFolder(folder) } catch let e as DropboxError where e.message.contains("exists") || e.message.contains("conflict") {
+            do {
+                try await client.createFolder(folder)
+                createdFolders.insert(folder.token)
+            } catch let e as DropboxError where e.message.contains("exists") || e.message.contains("conflict") {
                 // Already there: merge into it.
             }
         }
-        for file in files {
-            try checkpoint(control, reporter)
-            reporter.progress.currentFileName = (file.local as NSString).lastPathComponent
-            reporter.progress.currentSourcePath = file.local
-            reporter.progress.currentDestinationPath = file.remote.displayPath
-            reporter.progress.currentFileBytes = 0
-            reporter.progress.currentFileTotal = file.size
-            reporter.emit()
-
-            var mode = "add"
-            var autorename = false
-            if let existing = await client.metadata(file.remote) {
-                let localDate = (try? fm.attributesOfItem(atPath: file.local)[.modificationDate]) as? Date
-                let conflict = TransferConflict(
-                    sourceName: (file.local as NSString).lastPathComponent, sourcePath: file.local,
-                    sourceSize: file.size, sourceDate: localDate, targetPath: file.remote.displayPath,
-                    targetSize: existing.size, targetDate: existing.modified)
-                switch (control ?? TransferControl()).decide(conflict, policy: options.overwritePolicy) {
-                case .cancel:
-                    throw TransferCancelledError()
-                case .skip:
-                    reporter.progress.processedBytes += file.size
-                    reporter.progress.processedFiles += 1
-                    reporter.progress.skippedFiles += 1
-                    reporter.emit()
-                    continue
-                case .renameCopy, .renameExisting:
-                    autorename = true
-                case .overwrite:
-                    mode = "overwrite"
-                }
+        // What already exists in each target folder: one listing per folder instead of a request
+        // per file (folders created just now are known to be empty).
+        var existing: [String: [String: DropboxEntry]] = [:]
+        func existingEntry(_ remote: DropboxLocation) async -> DropboxEntry? {
+            let parent = remote.parent
+            if createdFolders.contains(parent.token) { return nil }
+            if existing[parent.token] == nil {
+                let entries = (try? await client.list(parent)) ?? []
+                existing[parent.token] = Dictionary(entries.map { ($0.name.lowercased(), $0) }, uniquingKeysWith: { a, _ in a })
             }
-            try await uploadFile(local: file.local, remote: file.remote, size: file.size, mode: mode, autorename: autorename,
-                                 client: client, control: control, reporter: reporter)
-            reporter.progress.processedFiles += 1
-            reporter.emit()
+            return existing[parent.token]?[remote.lastName.lowercased()]
+        }
+
+        let parallel = ParallelProgress(reporter: reporter, control: control)
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            var running = 0
+            for (index, file) in files.enumerated() {
+                try parallel.checkpoint()
+                var mode = "add"
+                var autorename = false
+                if let found = await existingEntry(file.remote), !found.isFolder {
+                    let localDate = (try? fm.attributesOfItem(atPath: file.local)[.modificationDate]) as? Date
+                    let conflict = TransferConflict(
+                        sourceName: (file.local as NSString).lastPathComponent, sourcePath: file.local,
+                        sourceSize: file.size, sourceDate: localDate, targetPath: file.remote.displayPath,
+                        targetSize: found.size, targetDate: found.modified)
+                    switch (control ?? TransferControl()).decide(conflict, policy: options.overwritePolicy) {
+                    case .cancel:
+                        throw TransferCancelledError()
+                    case .skip:
+                        parallel.skip(size: file.size)
+                        continue
+                    case .renameCopy, .renameExisting:
+                        autorename = true
+                    case .overwrite:
+                        mode = "overwrite"
+                    }
+                }
+                if running >= parallelTransfers {
+                    try await group.next()
+                    running -= 1
+                }
+                parallel.begin(index, name: (file.local as NSString).lastPathComponent,
+                               source: file.local, target: file.remote.displayPath, total: file.size)
+                let (m, auto) = (mode, autorename)
+                group.addTask {
+                    try await uploadFile(local: file.local, remote: file.remote, size: file.size, mode: m, autorename: auto,
+                                         client: client, control: control) { sent in
+                        parallel.written(index, sent)
+                    }
+                    parallel.finish(index, size: file.size)
+                }
+                running += 1
+            }
+            try await group.waitForAll()
         }
         reporter.emit(force: true)
     }
 
     static func uploadFile(local: String, remote: DropboxLocation, size: Int64, mode: String, autorename: Bool,
-                           client: DropboxClient, control: TransferControl?, reporter: TransferReporter) async throws {
+                           client: DropboxClient, control: TransferControl?,
+                           onBytes: @escaping @Sendable (Int64) -> Void) async throws {
         guard let path = remote.apiPath else { throw DropboxError("Read-only place.") }
         let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: local))
         defer { try? handle.close() }
-        let base = reporter.progress.processedBytes
         let modified = (try? FileManager.default.attributesOfItem(atPath: local)[.modificationDate] as? Date) ?? Date()
         let commit: [String: Any] = [
             "path": path, "mode": mode, "autorename": autorename, "mute": true,
@@ -281,15 +308,17 @@ public enum DropboxTransfer {
         if size <= Int64(chunkSize) {
             let data = try handle.readToEnd() ?? Data()
             _ = try await content("files/upload", arg: commit, body: data, client: client)
-            reporter.progress.processedBytes = base + size
-            reporter.progress.currentFileBytes = size
+            onBytes(size)
             return
         }
 
         var offset: Int64 = 0
         var sessionID: String?
         while offset < size {
-            try checkpoint(control, reporter)
+            if let control {
+                guard control.checkpoint() else { throw TransferCancelledError() }
+            }
+            if Task.isCancelled { throw TransferCancelledError() }
             guard let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty else { break }
             if let id = sessionID {
                 _ = try await content("files/upload_session/append_v2",
@@ -301,9 +330,7 @@ public enum DropboxTransfer {
                 guard sessionID != nil else { throw DropboxError("Dropbox did not start the upload.") }
             }
             offset += Int64(chunk.count)
-            reporter.progress.currentFileBytes = offset
-            reporter.progress.processedBytes = base + offset
-            reporter.emit()
+            onBytes(offset)
         }
         guard let id = sessionID else { throw DropboxError("Upload of \(local) failed.") }
         _ = try await content("files/upload_session/finish",
@@ -380,6 +407,95 @@ public enum DropboxTransfer {
     }
 }
 
+/// Progress of several files moving at once, folded into one report (thread-safe).
+final class ParallelProgress: @unchecked Sendable {
+    private struct Active {
+        let name: String
+        let source: String
+        let target: String
+        let total: Int64
+        var written: Int64
+    }
+
+    private let lock = NSLock()
+    private let reporter: TransferReporter
+    private let control: TransferControl?
+    private var completedBytes: Int64
+    private var active: [Int: Active] = [:]
+
+    init(reporter: TransferReporter, control: TransferControl?) {
+        self.reporter = reporter
+        self.control = control
+        completedBytes = reporter.progress.processedBytes
+    }
+
+    func begin(_ id: Int, name: String, source: String, target: String, total: Int64) {
+        lock.withLock {
+            active[id] = Active(name: name, source: source, target: target, total: total, written: 0)
+            publish(force: true)
+        }
+    }
+
+    func written(_ id: Int, _ bytes: Int64) {
+        lock.withLock {
+            active[id]?.written = bytes
+            publish(force: false)
+        }
+    }
+
+    func finish(_ id: Int, size: Int64) {
+        lock.withLock {
+            active[id] = nil
+            completedBytes += size
+            reporter.progress.processedFiles += 1
+            publish(force: true)
+        }
+    }
+
+    func skip(size: Int64) {
+        lock.withLock {
+            completedBytes += size
+            reporter.progress.processedFiles += 1
+            reporter.progress.skippedFiles += 1
+            publish(force: false)
+        }
+    }
+
+    /// Waits while paused; throws when cancelled.
+    func checkpoint() throws {
+        guard let control else { return }
+        if control.isPaused {
+            lock.withLock { reporter.notePaused(true); reporter.emit(force: true) }
+        }
+        let ok = control.checkpoint()
+        lock.withLock { reporter.notePaused(false) }
+        if !ok { throw TransferCancelledError() }
+    }
+
+    /// Under the lock: one file shows like before; several show "4 files: a, b, …" with their
+    /// combined bytes in the file bar.
+    private func publish(force: Bool) {
+        let files = active.keys.sorted().compactMap { active[$0] }
+        var p = reporter.progress
+        p.processedBytes = completedBytes + files.reduce(0) { $0 + $1.written }
+        if files.count == 1, let f = files.first {
+            p.currentFileName = f.name
+            p.currentSourcePath = f.source
+            p.currentDestinationPath = f.target
+        } else if let first = files.first {
+            let names = files.prefix(3).map(\.name).joined(separator: ", ") + (files.count > 3 ? ", …" : "")
+            p.currentFileName = "\(files.count) files at once: " + names
+            p.currentSourcePath = first.source
+            p.currentDestinationPath = first.target
+        }
+        p.currentFileBytes = files.reduce(0) { $0 + $1.written }
+        p.currentFileTotal = files.reduce(0) { $0 + $1.total }
+        reporter.progress = p
+        reporter.notePaused(control?.isPaused == true)
+        reporter.emit(force: force)
+    }
+}
+
 /// One HTTP download streamed into a file, with pause (task suspend) and cancel.
 final class StreamingDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let handle: FileHandle
@@ -421,9 +537,14 @@ final class StreamingDownload: NSObject, URLSessionDataDelegate, @unchecked Send
         }
         defer { watcher.cancel() }
 
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            delegate.lock.lock(); delegate.continuation = cont; delegate.lock.unlock()
-            task.resume()
+        // Cancelled task (another parallel download failed): stop this one too.
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                delegate.lock.lock(); delegate.continuation = cont; delegate.lock.unlock()
+                task.resume()
+            }
+        } onCancel: {
+            task.cancel()
         }
         if control?.isCancelled == true { throw TransferCancelledError() }
     }
