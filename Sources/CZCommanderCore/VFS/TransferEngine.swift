@@ -27,11 +27,12 @@ public final class TransferControl: @unchecked Sendable {
         condition.unlock()
         switch effective {
         case .overwriteAll: return .overwrite
-        case .skipAll: return .skip
+        // "Skip all" keeps what is already there: same size. A different size means a broken or
+        // changed file, which is overwritten.
+        case .skipAll: return Self.identicalAction(conflict)
         case .autoRenameSource: return .renameCopy
         case .autoRenameTarget: return .renameExisting
         case .overwriteOlder: return Self.olderAction(conflict)
-        case .skipIdentical: return Self.identicalAction(conflict)
         case .ask:
             guard let resolver = conflictResolver else { return .overwrite }
             let answer = resolver(conflict)
@@ -41,8 +42,7 @@ public final class TransferControl: @unchecked Sendable {
             case .overwriteAll: stick(.overwriteAll); return .overwrite
             case .overwriteAllOlder: stick(.overwriteOlder); return Self.olderAction(conflict)
             case .skip: return .skip
-            case .skipAll: stick(.skipAll); return .skip
-            case .skipAllIdentical: stick(.skipIdentical); return Self.identicalAction(conflict)
+            case .skipAll: stick(.skipAll); return Self.identicalAction(conflict)
             case .rename: return .renameCopy
             case .renameAll: stick(.autoRenameSource); return .renameCopy
             case .cancel: cancel(); return .cancel

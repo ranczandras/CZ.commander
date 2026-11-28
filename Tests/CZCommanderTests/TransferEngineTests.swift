@@ -278,7 +278,7 @@ final class SkipIdenticalTests: XCTestCase {
         fm.createFile(atPath: root + "/src/new.bin", contents: Data("N".utf8))
         let control = TransferControl()
         var asked = 0
-        control.conflictResolver = { _ in asked += 1; return .skipAllIdentical }
+        control.conflictResolver = { _ in asked += 1; return .skipAll }
         var last = FileOperationProgress()
         try TransferEngine.copyOrMove(sources: ["same.bin", "broken.bin", "new.bin"].map { root + "/src/" + $0 },
                                       to: root + "/dst", isMove: false,

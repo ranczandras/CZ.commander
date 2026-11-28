@@ -622,35 +622,48 @@ public final class CommanderAppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        // CZ_SNAPSHOT_OTHER_PATH=/dir opens that folder in the inactive panel (copy target in tests).
+        if let other = env["CZ_SNAPSHOT_OTHER_PATH"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+                CommanderViewModel.shared.inactivePanel.navigateTo(path: other)
+            }
+        }
         // CZ_SNAPSHOT_TYPE=text posts real key-down events to the main window (quick search test);
         // "<" stands for Backspace. CZ_SNAPSHOT_TYPE_INFO lines go to window_info.txt.
         if let typed = env["CZ_SNAPSHOT_TYPE"] {
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
                 guard let window = MainWindowController.window else { return }
-                for (n, ch) in typed.enumerated() {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + Double(n) * 0.15) {
+                // "@" waits 1.5 s (e.g. for a Dropbox listing) instead of typing.
+                var at = 0.0
+                for ch in typed {
+                    if ch == "@" { at += 1.5; continue }
+                    at += 0.15
+                    DispatchQueue.main.asyncAfter(deadline: .now() + at) {
                         let isBack = ch == "<"
                         let isF3 = ch == "|"
                         let isReturn = ch == "^"
                         let isF5 = ch == "%"
-                        let text = isBack ? "\u{7F}" : (isF3 ? "\u{F706}" : (isReturn ? "\r" : (isF5 ? "\u{F708}" : String(ch))))
+                        let isSpace = ch == "~"
+                        let text = isBack ? "\u{7F}" : (isF3 ? "\u{F706}" : (isReturn ? "\r" : (isF5 ? "\u{F708}" : (isSpace ? " " : String(ch)))))
                         if let ev = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
                                                      windowNumber: window.windowNumber, context: nil, characters: text,
-                                                     charactersIgnoringModifiers: text, isARepeat: false, keyCode: isBack ? 51 : (isF3 ? 99 : (isReturn ? 36 : (isF5 ? 96 : 0)))) {
+                                                     charactersIgnoringModifiers: text, isARepeat: false, keyCode: isBack ? 51 : (isF3 ? 99 : (isReturn ? 36 : (isF5 ? 96 : (isSpace ? 49 : 0))))) {
                             NSApp.postEvent(ev, atStart: false)
                         }
                     }
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + Double(typed.count) * 0.15 + 0.5) {
+                let waits = Double(typed.filter { $0 == "@" }.count) * 1.5
+                DispatchQueue.main.asyncAfter(deadline: .now() + Double(typed.count) * 0.15 + waits + 0.5) {
                     let p = CommanderViewModel.shared.activePanel
-                    let line = "typed=\(typed) filter=\(p.activeTab.quickFilter) visible=\(p.isQuickFilterVisible) items=\(p.displayedItems.count) cursor=\(p.cursorIndex) quickLook=\(QuickLookController.shared.isOpen) firstResponder=\(String(describing: window.firstResponder.map { type(of: $0) }))\n"
+                    let focusedSize = p.focusedItem.map { "\($0.name)=\($0.calculatedDirectorySize ?? $0.size)" } ?? "-"
+                    let line = "typed=\(typed) filter=\(p.activeTab.quickFilter) visible=\(p.isQuickFilterVisible) items=\(p.displayedItems.count) cursor=\(p.cursorIndex) focused=\(focusedSize) quickLook=\(QuickLookController.shared.isOpen) firstResponder=\(String(describing: window.firstResponder.map { type(of: $0) }))\n"
                     let info = (dir as NSString).appendingPathComponent("typed_info.txt")
                     if !FileManager.default.fileExists(atPath: info) { FileManager.default.createFile(atPath: info, contents: nil) }
                     if let h = FileHandle(forWritingAtPath: info) { h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); h.closeFile() }
                 }
             }
         }
-        let typeDelay = env["CZ_SNAPSHOT_TYPE"].map { 3.0 + Double($0.count) * 0.15 + 1.5 } ?? 0
+        let typeDelay = env["CZ_SNAPSHOT_TYPE"].map { 3.0 + Double($0.count) * 0.15 + Double($0.filter { $0 == "@" }.count) * 1.5 + 1.5 } ?? 0
         DispatchQueue.main.asyncAfter(deadline: .now() + max(typeDelay, env["CZ_SNAPSHOT_PATH"] == nil ? 2.0 : 5.0)) { shoot(0) }
     }
 

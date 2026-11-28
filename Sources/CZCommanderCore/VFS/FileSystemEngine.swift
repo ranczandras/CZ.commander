@@ -8,8 +8,6 @@ public enum OverwritePolicy: String, CaseIterable, Codable, Sendable {
     case overwriteOlder = "overwriteOlder"
     case autoRenameSource = "autoRenameSource"
     case autoRenameTarget = "autoRenameTarget"
-    /// Same size = already there, skip it; a different size (a broken or changed file) is overwritten.
-    case skipIdentical = "skipIdentical"
 
     public var displayName: String {
         switch self {
@@ -18,15 +16,13 @@ public enum OverwritePolicy: String, CaseIterable, Codable, Sendable {
         case .overwriteAll:
             return "Overwrite all"
         case .skipAll:
-            return "Skip all"
+            return "Skip all existing (same size), overwrite different size"
         case .overwriteOlder:
             return "Overwrite all older"
         case .autoRenameSource:
             return "Auto-rename copied"
         case .autoRenameTarget:
             return "Auto-rename target"
-        case .skipIdentical:
-            return "Skip identical, overwrite different size"
         }
     }
 }
@@ -55,7 +51,7 @@ public struct TransferConflict: Sendable, Equatable {
 
 /// The user's answer in the "File exists" question (Total Commander's buttons).
 public enum TransferConflictDecision: Sendable {
-    case overwrite, overwriteAll, overwriteAllOlder, skip, skipAll, skipAllIdentical, rename, renameAll, cancel
+    case overwrite, overwriteAll, overwriteAllOlder, skip, skipAll, rename, renameAll, cancel
 }
 
 /// What the copy loop does with one existing target.
