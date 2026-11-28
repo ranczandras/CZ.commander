@@ -60,7 +60,7 @@ final class AppUninstallerSession: ObservableObject {
         var needsAppManagement = false
     }
 
-    static let appManagementSettingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles")!
+    static let automationSettingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation")!
 
     @Published private(set) var apps: [InstalledApp] = []
     @Published private(set) var appSizes: [String: Int64] = [:]
@@ -225,12 +225,21 @@ final class AppUninstallerSession: ObservableObject {
             let urls = [URL(fileURLWithPath: app.path)] + leftovers.map { URL(fileURLWithPath: $0.path) }
             let sizes = Dictionary(uniqueKeysWithValues: [(app.path, plan.bundleSize)] + leftovers.map { ($0.path, $0.sizeBytes) })
             var failures: [String] = []
-            var blocked = false
+            var automationDenied = false
             do {
                 _ = try await NSWorkspace.shared.recycle(urls)
             } catch {
-                failures.append(error.localizedDescription)
-                blocked = AppUninstallEngine.isPermissionError(error)
+                // Refused (root-owned app from a .pkg, App Management…): let Finder do it. Finder
+                // asks for the administrator password itself and may remove apps.
+                let left = urls.map(\.path).filter { FileManager.default.fileExists(atPath: $0) || AppUninstallEngine.isSymlinkPath($0) }
+                if !left.isEmpty {
+                    phase = .working("Asking Finder to move it to the Trash (it may ask for your password)…")
+                    let finderError = await Task.detached { AppUninstallEngine.trashWithFinder(left) }.value
+                    if let finderError {
+                        automationDenied = AppUninstallEngine.isAutomationDenied(finderError)
+                        failures.append(automationDenied ? "CZ.commander may not control Finder." : finderError)
+                    }
+                }
             }
             // A partial failure (e.g. password prompt cancelled) still moves the rest.
             var movedPaths = Set<String>()
@@ -242,10 +251,8 @@ final class AppUninstallerSession: ObservableObject {
                 }
             }
             let bytes = movedPaths.reduce(Int64(0)) { $0 + (sizes[$1] ?? 0) }
-            // The app bundle itself still there after a permission error: App Management is off.
-            let appStillThere = FileManager.default.fileExists(atPath: app.path)
             report = Report(appName: app.name, movedCount: movedPaths.count, movedBytes: bytes, failures: failures,
-                            needsAppManagement: blocked && appStillThere)
+                            needsAppManagement: automationDenied && FileManager.default.fileExists(atPath: app.path))
             phase = .idle
 
             if !FileManager.default.fileExists(atPath: app.path) {
@@ -652,7 +659,7 @@ struct AppUninstallerView: View {
                      : "\(report.appName) was not removed.")
                     .font(.system(size: 12, weight: .semibold))
                 if report.needsAppManagement {
-                    Text("macOS blocked it: CZ.commander needs the App Management permission to remove apps. Open System Settings → Privacy & Security → App Management, turn on CZ.commander, then uninstall again.")
+                    Text("CZ.commander asks Finder to remove apps it may not remove itself, but is not allowed to control Finder. Open System Settings → Privacy & Security → Automation, turn on Finder under CZ.commander, then uninstall again.")
                         .font(.system(size: 11))
                         .foregroundColor(.orange)
                         .fixedSize(horizontal: false, vertical: true)
@@ -667,10 +674,10 @@ struct AppUninstallerView: View {
             }
             Spacer()
             if report.needsAppManagement {
-                Button("Open App Management…") {
-                    NSWorkspace.shared.open(AppUninstallerSession.appManagementSettingsURL)
+                Button("Open Automation Settings…") {
+                    NSWorkspace.shared.open(AppUninstallerSession.automationSettingsURL)
                 }
-                .help("System Settings → Privacy & Security → App Management: turn on CZ.commander, then try again")
+                .help("System Settings → Privacy & Security → Automation: allow CZ.commander to control Finder, then try again")
             }
             Button("Dismiss") { session.report = nil }
         }

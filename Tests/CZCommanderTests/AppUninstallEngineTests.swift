@@ -198,3 +198,21 @@ final class AppUninstallVendorTests: XCTestCase {
         XCTAssertNil(AppUninstallEngine.vendorUninstaller(for: "/Applications/Safari.app"))
     }
 }
+
+final class FinderTrashScriptTests: XCTestCase {
+    func testScriptEscapesQuotesAndBackslashes() throws {
+        let script = AppUninstallEngine.finderDeleteScript(["/Applications/My \"Best\" App.app", "/tmp/a\\b"])
+        XCTAssertEqual(script, #"tell application "Finder" to delete {POSIX file "/Applications/My \"Best\" App.app", POSIX file "/tmp/a\\b"}"#)
+        // osascript must accept it (compile only, nothing runs).
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osacompile")
+        let out = FileManager.default.temporaryDirectory.appendingPathComponent("czc-\(UUID().uuidString).scpt").path
+        defer { try? FileManager.default.removeItem(atPath: out) }
+        p.arguments = ["-e", script, "-o", out]
+        p.standardError = Pipe()
+        try p.run(); p.waitUntilExit()
+        XCTAssertEqual(p.terminationStatus, 0)
+        XCTAssertTrue(AppUninstallEngine.isAutomationDenied("execution error: Not authorized to send Apple events to Finder. (-1743)"))
+        XCTAssertFalse(AppUninstallEngine.isAutomationDenied("User canceled. (-128)"))
+    }
+}
