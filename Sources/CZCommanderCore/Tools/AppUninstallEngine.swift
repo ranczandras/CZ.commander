@@ -169,6 +169,63 @@ public enum AppUninstallEngine {
         return text.isEmpty ? "Finder could not move it to the Trash." : text
     }
 
+    /// Moves `paths` into the user's Trash as administrator, through the system authentication
+    /// dialog (which accepts Touch ID on Macs that have it, unlike Finder's password-only one).
+    /// Returns nil on success, "cancelled" when the user cancelled, or the error text.
+    public static func trashAsAdministrator(_ paths: [String], appName: String) -> String? {
+        guard !paths.isEmpty else { return nil }
+        let script = adminTrashScript(paths, trash: NSHomeDirectory() + "/.Trash", appName: appName)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", script]
+        let errorPipe = Pipe()
+        process.standardError = errorPipe
+        process.standardOutput = Pipe()
+        do {
+            try process.run()
+            process.waitUntilExit()
+        } catch {
+            return error.localizedDescription
+        }
+        if process.terminationStatus == 0 { return nil }
+        let text = String(data: errorPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if text.contains("-128") { return "cancelled" }
+        return text.isEmpty ? "Could not move it to the Trash as administrator." : text
+    }
+
+    /// `do shell script "mv …" with administrator privileges`, every path single-quoted for the
+    /// shell and the whole command escaped for AppleScript. Names already in the Trash get a
+    /// time suffix like Finder's.
+    public static func adminTrashScript(_ paths: [String], trash: String, appName: String, now: Date = Date()) -> String {
+        func shellQuote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+        let stamp: String = {
+            let f = DateFormatter()
+            f.dateFormat = "HH.mm.ss"
+            return f.string(from: now)
+        }()
+        var used = Set<String>()
+        var commands: [String] = []
+        for path in paths {
+            let name = (path as NSString).lastPathComponent
+            var target = (trash as NSString).appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: target) || used.contains(target) {
+                let ext = (name as NSString).pathExtension
+                let base = (name as NSString).deletingPathExtension
+                let renamed = base + " " + stamp + (ext.isEmpty ? "" : "." + ext)
+                target = (trash as NSString).appendingPathComponent(renamed)
+            }
+            used.insert(target)
+            commands.append("/bin/mv -f " + shellQuote(path) + " " + shellQuote(target))
+        }
+        let shell = commands.joined(separator: " && ")
+        func appleQuote(_ s: String) -> String {
+            "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+        }
+        let prompt = "CZ.commander wants to move \(appName) and its files to the Trash."
+        return "do shell script " + appleQuote(shell) + " with prompt " + appleQuote(prompt) + " with administrator privileges"
+    }
+
     /// AppleScript that moves `paths` to the Trash; quotes and backslashes in names are escaped.
     public static func finderDeleteScript(_ paths: [String]) -> String {
         func quoted(_ p: String) -> String {

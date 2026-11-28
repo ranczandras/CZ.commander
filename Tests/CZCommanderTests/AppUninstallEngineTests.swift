@@ -216,3 +216,49 @@ final class FinderTrashScriptTests: XCTestCase {
         XCTAssertFalse(AppUninstallEngine.isAutomationDenied("User canceled. (-128)"))
     }
 }
+
+final class AdminTrashScriptTests: XCTestCase {
+    func testScriptQuotesAndCompiles() throws {
+        let trash = FileManager.default.temporaryDirectory.appendingPathComponent("czc-trash-\(UUID().uuidString)").path
+        try FileManager.default.createDirectory(atPath: trash, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: trash) }
+        FileManager.default.createFile(atPath: trash + "/Taken.app", contents: nil)   // name already in the Trash
+        let script = AppUninstallEngine.adminTrashScript(
+            ["/Applications/Taken.app", "/Library/Application Support/It's \"Mine\""], trash: trash, appName: "Taken",
+            now: Date(timeIntervalSince1970: 0))
+        XCTAssertTrue(script.hasPrefix("do shell script \"/bin/mv -f '/Applications/Taken.app' '" + trash + "/Taken "))
+        XCTAssertTrue(script.contains("with administrator privileges"))
+        XCTAssertTrue(script.contains(#"It'\\''s \"Mine\""#), script)
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osacompile")
+        let out = trash + "/check.scpt"
+        p.arguments = ["-e", script, "-o", out]
+        p.standardError = Pipe()
+        try p.run(); p.waitUntilExit()
+        XCTAssertEqual(p.terminationStatus, 0, "AppleScript must compile")
+    }
+}
+
+final class AdminTrashRunTests: XCTestCase {
+    func testMoveCommandWorksOnAwkwardNames() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("czc-mvrun-\(UUID().uuidString)").path
+        defer { try? fm.removeItem(atPath: root) }
+        try fm.createDirectory(atPath: root + "/trash", withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: root + "/src/It's \"Mine\" App.app/Contents", withIntermediateDirectories: true)
+        fm.createFile(atPath: root + "/src/plain file", contents: Data("x".utf8))
+        var script = AppUninstallEngine.adminTrashScript([root + "/src/It's \"Mine\" App.app", root + "/src/plain file"],
+                                                         trash: root + "/trash", appName: "Mine")
+        // Same command without the administrator part, so the test needs no password.
+        script = script.replacingOccurrences(of: " with administrator privileges", with: "")
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", script]
+        p.standardError = Pipe()
+        try p.run(); p.waitUntilExit()
+        XCTAssertEqual(p.terminationStatus, 0)
+        XCTAssertTrue(fm.fileExists(atPath: root + "/trash/It's \"Mine\" App.app/Contents"))
+        XCTAssertTrue(fm.fileExists(atPath: root + "/trash/plain file"))
+        XCTAssertFalse(fm.fileExists(atPath: root + "/src/plain file"))
+    }
+}
