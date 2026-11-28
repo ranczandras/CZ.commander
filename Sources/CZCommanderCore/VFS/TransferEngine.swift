@@ -31,6 +31,7 @@ public final class TransferControl: @unchecked Sendable {
         case .autoRenameSource: return .renameCopy
         case .autoRenameTarget: return .renameExisting
         case .overwriteOlder: return Self.olderAction(conflict)
+        case .skipIdentical: return Self.identicalAction(conflict)
         case .ask:
             guard let resolver = conflictResolver else { return .overwrite }
             let answer = resolver(conflict)
@@ -41,11 +42,18 @@ public final class TransferControl: @unchecked Sendable {
             case .overwriteAllOlder: stick(.overwriteOlder); return Self.olderAction(conflict)
             case .skip: return .skip
             case .skipAll: stick(.skipAll); return .skip
+            case .skipAllIdentical: stick(.skipIdentical); return Self.identicalAction(conflict)
             case .rename: return .renameCopy
             case .renameAll: stick(.autoRenameSource); return .renameCopy
             case .cancel: cancel(); return .cancel
             }
         }
+    }
+
+    /// Skip when both sizes match, overwrite otherwise (a broken or changed copy).
+    static func identicalAction(_ c: TransferConflict) -> TransferConflictAction {
+        guard let s = c.sourceSize, let t = c.targetSize else { return .overwrite }
+        return s == t ? .skip : .overwrite
     }
 
     /// Overwrite only when the source is newer than the target.
