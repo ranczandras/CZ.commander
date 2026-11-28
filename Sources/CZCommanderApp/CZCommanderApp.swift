@@ -568,6 +568,8 @@ public final class CommanderAppDelegate: NSObject, NSApplicationDelegate {
                 let m = FileOperationManager.shared
                 m.copy([src + "/Footage"], to: dst)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) { m.cancel() }
+            case "lanes":
+                FileOperationManager.shared.showLanePreview()
             case "fileopbg":
                 // A paused copy running in the background, to show the toolbar indicator.
                 let src = (dir as NSString).appendingPathComponent("fileopbg-src")
@@ -609,7 +611,7 @@ public final class CommanderAppDelegate: NSObject, NSApplicationDelegate {
             default: break
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + (dialogs[i] == "uninstaller" ? 6.0 : (dialogs[i] == "fileop" ? 2.0 : 1.0))) {
-                let shotWindow = AuxWindow.window(dialogs[i] == "password" ? "fileop" : dialogs[i]) ?? window
+                let shotWindow = AuxWindow.window(["password", "lanes"].contains(dialogs[i]) ? "fileop" : dialogs[i]) ?? window
                 if let view = shotWindow.contentView, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
                     view.cacheDisplay(in: view.bounds, to: rep)
                     let url = URL(fileURLWithPath: dir).appendingPathComponent("dialog_\(dialogs[i]).png")

@@ -30,13 +30,14 @@ enum AuxWindow {
         .frame(minWidth: minSize.width, minHeight: minSize.height)
         .background(Color(nsColor: .windowBackgroundColor))
 
-        let window = SquareCommanderWindow(
+        let window = AuxPanelWindow(
             contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.borderless, .resizable, .miniaturizable, .closable],
             backing: .buffered,
             defer: false
         )
         window.title = title
+        window.auxID = id
         let host = NSHostingView(rootView: root)
         host.sizingOptions = []
         let container = NSView(frame: NSRect(origin: .zero, size: size))
@@ -83,15 +84,15 @@ enum AuxWindow {
     }
 }
 
-/// Square title bar: drag to move, double-click to zoom; close hides the window.
+/// Square title bar (dragging and double-click zoom are handled by `AuxPanelWindow`); close hides the window.
 struct AuxWindowTitleBar: View {
     let id: String
     let title: String
+    static let height: CGFloat = 26
     @State private var hovering = false
 
     var body: some View {
         ZStack {
-            AuxWindowDragArea(id: id)
             HStack(spacing: 7) {
                 button(Color(red: 1.0, green: 0.37, blue: 0.34), "xmark", "Hide") { AuxWindow.hide(id) }
                 button(Color(red: 1.0, green: 0.74, blue: 0.18), "minus", "Minimize") { AuxWindow.minimize(id) }
@@ -107,7 +108,7 @@ struct AuxWindowTitleBar: View {
                 .foregroundColor(.secondary)
                 .allowsHitTesting(false)
         }
-        .frame(height: 26)
+        .frame(height: Self.height)
         .background(Color(nsColor: .windowBackgroundColor))
         .overlay(Rectangle().fill(Color(nsColor: .separatorColor)).frame(height: 1), alignment: .bottom)
     }
@@ -131,26 +132,27 @@ struct AuxWindowTitleBar: View {
     }
 }
 
-private struct AuxWindowDragArea: NSViewRepresentable {
-    let id: String
+/// Aux window that moves when dragged anywhere on its title bar. SwiftUI hit-testing inside the
+/// hosting view only let some spots of the bar through, so the window handles it itself.
+final class AuxPanelWindow: SquareCommanderWindow {
+    var auxID = ""
+    /// The three square buttons at the left of the title bar keep their clicks.
+    private static let buttonsWidth: CGFloat = 80
 
-    func makeNSView(context: Context) -> NSView {
-        let v = DragView()
-        v.windowID = id
-        return v
-    }
-    func updateNSView(_ nsView: NSView, context: Context) {}
-
-    final class DragView: NSView {
-        var windowID = ""
-        override var mouseDownCanMoveWindow: Bool { true }
-        override func mouseDown(with event: NSEvent) {
-            if event.clickCount == 2 {
-                let id = windowID
-                MainActor.assumeIsolated { AuxWindow.toggleZoom(id) }
-            } else {
-                window?.performDrag(with: event)
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown, let content = contentView {
+            let p = content.convert(event.locationInWindow, from: nil)
+            let fromTop = content.isFlipped ? p.y : content.bounds.height - p.y
+            if fromTop >= 0, fromTop < AuxWindowTitleBar.height, p.x > Self.buttonsWidth {
+                if event.clickCount == 2 {
+                    AuxWindow.toggleZoom(auxID)
+                } else {
+                    if !isKeyWindow { makeKeyAndOrderFront(nil) }
+                    performDrag(with: event)
+                }
+                return
             }
         }
+        super.sendEvent(event)
     }
 }

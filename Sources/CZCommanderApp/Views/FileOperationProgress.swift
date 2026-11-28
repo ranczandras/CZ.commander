@@ -174,6 +174,35 @@ final class FileOperationManager: ObservableObject {
         }
     }
 
+    /// Snapshot hook only: shows the window with four parallel Dropbox files in flight.
+    func showLanePreview() {
+        var p = FileOperationProgress(currentFileName: "4 files at once", processedFiles: 12, totalFiles: 40,
+                                      processedBytes: 9_800_000_000, totalBytes: 31_000_000_000, bytesPerSecond: 96_000_000)
+        p.currentSourcePath = "Dropbox/Footage/Day 2/A001_C004.mov"
+        p.currentDestinationPath = "/Volumes/RAID/Footage/Day 2/A001_C004.mov"
+        p.elapsedSeconds = 104
+        p.lanes = [
+            TransferLane(id: 0, name: "A001_C004.mov", bytes: 1_700_000_000, total: 2_100_000_000, bytesPerSecond: 26_000_000),
+            TransferLane(id: 1, name: "A001_C005.mov", bytes: 640_000_000, total: 1_900_000_000, bytesPerSecond: 24_500_000),
+            TransferLane(id: 2, name: "A001_C006.mov", bytes: 210_000_000, total: 2_400_000_000, bytesPerSecond: 23_100_000),
+            TransferLane(id: 3, name: "Sound_Day2_Take14.wav", bytes: 40_000_000, total: 380_000_000, bytesPerSecond: 22_400_000),
+        ]
+        progress = p
+        current = Job(kind: .copy(sources: [], destination: "", options: FileOperationOptions()), title: "Download 40 items from Dropbox")
+        showDialog()
+    }
+
+    /// Grows the progress window so every parallel lane fits (never shrinks a window the user made bigger).
+    static func fitDialog(lanes: Int) {
+        guard let window = AuxWindow.window(windowID), lanes > 1 else { return }
+        let needed = CGFloat(330 + (lanes - 1) * 34)
+        var frame = window.frame
+        guard frame.height < needed else { return }
+        frame.origin.y -= needed - frame.height
+        frame.size.height = needed
+        window.setFrame(frame, display: true)
+    }
+
     /// "Background": hides the window, the job keeps running (toolbar indicator brings it back).
     func hideDialog() {
         AuxWindow.hide(Self.windowID)
@@ -516,7 +545,13 @@ struct FileOperationProgressView: View {
             pathRow("From:", p.currentSourcePath.isEmpty ? p.currentFileName : p.currentSourcePath)
             pathRow("To:", p.currentDestinationPath)
 
-            if p.currentFileTotal > 0 {
+            if !p.lanes.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(p.lanes) { lane in laneRow(lane) }
+                }
+                .onAppear { FileOperationManager.fitDialog(lanes: p.lanes.count) }
+                .onChange(of: p.lanes.count) { _, n in FileOperationManager.fitDialog(lanes: n) }
+            } else if p.currentFileTotal > 0 {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack {
                         Text(p.currentFileName).font(.system(size: 11)).lineLimit(1).truncationMode(.middle)
@@ -549,6 +584,22 @@ struct FileOperationProgressView: View {
             }
         }
         .onAppear { lastTitle = manager.current?.title ?? lastTitle }
+    }
+
+    /// One of the files moving in parallel: its own bar, percent and speed.
+    private func laneRow(_ lane: TransferLane) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 8) {
+                Text(lane.name).font(.system(size: 11)).lineLimit(1).truncationMode(.middle)
+                Spacer()
+                Text(String(format: "%3.0f%%", lane.fraction * 100) + "   " + size(lane.bytes) + " / " + size(lane.total))
+                    .font(.system(size: 10.5, design: .monospaced))
+                Text(manager.isPaused ? "paused" : FileOperationManager.speed(lane.bytesPerSecond))
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .frame(width: 86, alignment: .trailing)
+            }
+            SquareProgressBar(fraction: lane.fraction)
+        }
     }
 
     private func pathRow(_ label: String, _ path: String) -> some View {

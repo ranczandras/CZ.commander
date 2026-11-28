@@ -112,8 +112,13 @@ public enum DropboxTransfer {
                 parallel.begin(index, name: (file.relativePath as NSString).lastPathComponent,
                                source: file.location.displayPath, target: finalTarget, total: file.size)
                 group.addTask {
-                    try await downloadFile(file, to: finalTarget, client: client, control: control) { written in
-                        parallel.written(index, written)
+                    do {
+                        try await downloadFile(file, to: finalTarget, client: client, control: control) { written in
+                            parallel.written(index, written)
+                        }
+                    } catch {
+                        parallel.abandon(index)
+                        throw error
                     }
                     parallel.finish(index, size: file.size)
                 }
@@ -122,6 +127,7 @@ public enum DropboxTransfer {
             try await group.waitForAll()
         }
         reporter.progress.currentFileName = ""
+        reporter.progress.lanes = []
         reporter.emit(force: true)
         return items.map { (localDir as NSString).appendingPathComponent($0.name) }
     }
@@ -280,9 +286,14 @@ public enum DropboxTransfer {
                                source: file.local, target: file.remote.displayPath, total: file.size)
                 let (m, auto) = (mode, autorename)
                 group.addTask {
-                    try await uploadFile(local: file.local, remote: file.remote, size: file.size, mode: m, autorename: auto,
-                                         client: client, control: control) { sent in
-                        parallel.written(index, sent)
+                    do {
+                        try await uploadFile(local: file.local, remote: file.remote, size: file.size, mode: m,
+                                             autorename: auto, client: client, control: control) { sent in
+                            parallel.written(index, sent)
+                        }
+                    } catch {
+                        parallel.abandon(index)
+                        throw error
                     }
                     parallel.finish(index, size: file.size)
                 }
@@ -290,6 +301,7 @@ public enum DropboxTransfer {
             }
             try await group.waitForAll()
         }
+        reporter.progress.lanes = []
         reporter.emit(force: true)
     }
 
@@ -407,14 +419,28 @@ public enum DropboxTransfer {
     }
 }
 
-/// Progress of several files moving at once, folded into one report (thread-safe).
+/// Progress of several files moving at once (thread-safe). Every file in flight gets its own
+/// lane (name, bytes, speed); the totals cover all of them.
 final class ParallelProgress: @unchecked Sendable {
     private struct Active {
         let name: String
         let source: String
         let target: String
         let total: Int64
-        var written: Int64
+        var written: Int64 = 0
+        var speed: Double = 0
+        var sampleTime: TimeInterval
+        var sampleBytes: Int64 = 0
+
+        /// Smoothed bytes/second, resampled at most twice a second.
+        mutating func sample(at t: TimeInterval) {
+            let dt = t - sampleTime
+            guard dt >= 0.5 else { return }
+            let instant = Double(written - sampleBytes) / dt
+            speed = speed == 0 ? instant : speed * 0.5 + instant * 0.5
+            sampleTime = t
+            sampleBytes = written
+        }
     }
 
     private let lock = NSLock()
@@ -431,14 +457,17 @@ final class ParallelProgress: @unchecked Sendable {
 
     func begin(_ id: Int, name: String, source: String, target: String, total: Int64) {
         lock.withLock {
-            active[id] = Active(name: name, source: source, target: target, total: total, written: 0)
+            active[id] = Active(name: name, source: source, target: target, total: total,
+                                sampleTime: reporter.now)
             publish(force: true)
         }
     }
 
     func written(_ id: Int, _ bytes: Int64) {
         lock.withLock {
+            guard active[id] != nil else { return }
             active[id]?.written = bytes
+            active[id]?.sample(at: reporter.now)
             publish(force: false)
         }
     }
@@ -448,6 +477,14 @@ final class ParallelProgress: @unchecked Sendable {
             active[id] = nil
             completedBytes += size
             reporter.progress.processedFiles += 1
+            publish(force: true)
+        }
+    }
+
+    /// A file that failed or was cancelled: its partial bytes leave the total.
+    func abandon(_ id: Int) {
+        lock.withLock {
+            active[id] = nil
             publish(force: true)
         }
     }
@@ -472,26 +509,28 @@ final class ParallelProgress: @unchecked Sendable {
         if !ok { throw TransferCancelledError() }
     }
 
-    /// Under the lock: one file shows like before; several show "4 files: a, b, …" with their
-    /// combined bytes in the file bar.
+    /// Under the lock. One file shows like an ordinary copy; several get a lane each.
     private func publish(force: Bool) {
-        let files = active.keys.sorted().compactMap { active[$0] }
+        let ids = active.keys.sorted()
+        let files = ids.compactMap { active[$0] }
         var p = reporter.progress
         p.processedBytes = completedBytes + files.reduce(0) { $0 + $1.written }
-        if files.count == 1, let f = files.first {
-            p.currentFileName = f.name
-            p.currentSourcePath = f.source
-            p.currentDestinationPath = f.target
-        } else if let first = files.first {
-            let names = files.prefix(3).map(\.name).joined(separator: ", ") + (files.count > 3 ? ", …" : "")
-            p.currentFileName = "\(files.count) files at once: " + names
+        if let first = files.first {
+            p.currentFileName = files.count == 1 ? first.name : "\(files.count) files at once"
             p.currentSourcePath = first.source
             p.currentDestinationPath = first.target
         }
         p.currentFileBytes = files.reduce(0) { $0 + $1.written }
         p.currentFileTotal = files.reduce(0) { $0 + $1.total }
+        let paused = control?.isPaused == true
+        p.lanes = files.count > 1
+            ? zip(ids, files).map { id, f in
+                TransferLane(id: id, name: f.name, bytes: f.written, total: f.total,
+                             bytesPerSecond: paused ? 0 : f.speed)
+            }
+            : []
         reporter.progress = p
-        reporter.notePaused(control?.isPaused == true)
+        reporter.notePaused(paused)
         reporter.emit(force: force)
     }
 }

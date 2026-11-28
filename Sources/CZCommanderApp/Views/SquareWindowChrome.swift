@@ -6,7 +6,7 @@ import CZCommanderCore
 // so the app draws its own square title bar (drag area + square window buttons).
 
 /// Borderless windows refuse key/main status by default; the commander window needs both.
-final class SquareCommanderWindow: NSWindow {
+class SquareCommanderWindow: NSWindow {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 

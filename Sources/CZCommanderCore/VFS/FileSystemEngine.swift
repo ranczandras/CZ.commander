@@ -84,6 +84,25 @@ public struct FileOperationOptions: Codable, Sendable {
     }
 }
 
+/// One of several files in flight at once.
+public struct TransferLane: Sendable, Equatable, Identifiable {
+    public let id: Int
+    public var name: String
+    public var bytes: Int64
+    public var total: Int64
+    public var bytesPerSecond: Double
+
+    public var fraction: Double { total > 0 ? min(1, Double(bytes) / Double(total)) : 0 }
+
+    public init(id: Int, name: String, bytes: Int64, total: Int64, bytesPerSecond: Double) {
+        self.id = id
+        self.name = name
+        self.bytes = bytes
+        self.total = total
+        self.bytesPerSecond = bytesPerSecond
+    }
+}
+
 public struct FileOperationProgress: Sendable {
     public var currentFileName: String
     public var processedFiles: Int
@@ -103,6 +122,9 @@ public struct FileOperationProgress: Sendable {
     public var isScanning: Bool = false
     /// Files left alone because the target existed (Skip / Skip all / older).
     public var skippedFiles: Int = 0
+    /// Files moving at the same time (parallel Dropbox transfers), each with its own bar.
+    /// Empty for ordinary one-at-a-time copies.
+    public var lanes: [TransferLane] = []
 
     public var currentFileFraction: Double {
         currentFileTotal > 0 ? min(1, Double(currentFileBytes) / Double(currentFileTotal)) : 0
