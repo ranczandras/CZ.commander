@@ -197,7 +197,8 @@ final class AppUninstallerSession: ObservableObject {
             // 1. Quit the app (and wait for it).
             if isRunning(app) {
                 for running in NSWorkspace.shared.runningApplications
-                where running.bundleURL?.standardizedFileURL.path == app.path || running.bundleIdentifier == app.bundleID {
+                where running.bundleURL?.standardizedFileURL.path == app.path
+                    || (app.bundleID != nil && running.bundleIdentifier == app.bundleID) {
                     running.terminate()
                 }
                 for _ in 0..<40 where isRunning(app) {
@@ -233,19 +234,25 @@ final class AppUninstallerSession: ObservableObject {
                 // asks for the administrator password itself and may remove apps.
                 let left = urls.map(\.path).filter { FileManager.default.fileExists(atPath: $0) || AppUninstallEngine.isSymlinkPath($0) }
                 if !left.isEmpty {
-                    // System authentication (Touch ID or password) first; Finder as the fallback.
-                    phase = .working("Waiting for your Touch ID or administrator password…")
-                    let name = app.name
-                    let adminError = await Task.detached { AppUninstallEngine.trashAsAdministrator(left, appName: name) }.value
-                    if adminError == "cancelled" {
-                        failures.append("Cancelled at the administrator prompt.")
-                    } else if adminError != nil {
-                        let still = left.filter { FileManager.default.fileExists(atPath: $0) || AppUninstallEngine.isSymlinkPath($0) }
-                        phase = .working("Asking Finder to move it to the Trash (it may ask for your password)…")
-                        let finderError = await Task.detached { AppUninstallEngine.trashWithFinder(still) }.value
-                        if let finderError {
-                            automationDenied = AppUninstallEngine.isAutomationDenied(finderError)
-                            failures.append(automationDenied ? "CZ.commander may not control Finder." : finderError)
+                    // Finder first (brought to the front, so its prompt takes Touch ID); the system
+                    // administrator prompt (password) only when Finder may not be controlled.
+                    phase = .working("Finder is moving it to the Trash: confirm with Touch ID or your password…")
+                    let finderError = await Task.detached { AppUninstallEngine.trashWithFinder(left) }.value
+                    NSApp.activate(ignoringOtherApps: true)
+                    if let finderError {
+                        if finderError.contains("-128") {
+                            failures.append("Cancelled at the password prompt.")
+                        } else {
+                            let still = left.filter { FileManager.default.fileExists(atPath: $0) || AppUninstallEngine.isSymlinkPath($0) }
+                            phase = .working("Waiting for the administrator password…")
+                            let name = app.name
+                            let adminError = await Task.detached { AppUninstallEngine.trashAsAdministrator(still, appName: name) }.value
+                            NSApp.activate(ignoringOtherApps: true)
+                            if let adminError {
+                                automationDenied = AppUninstallEngine.isAutomationDenied(finderError)
+                                failures.append(adminError == "cancelled" ? "Cancelled at the administrator prompt."
+                                                : (automationDenied ? "CZ.commander may not control Finder." : finderError))
+                            }
                         }
                     }
                 }

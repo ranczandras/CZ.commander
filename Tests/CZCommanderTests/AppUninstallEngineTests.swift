@@ -202,7 +202,7 @@ final class AppUninstallVendorTests: XCTestCase {
 final class FinderTrashScriptTests: XCTestCase {
     func testScriptEscapesQuotesAndBackslashes() throws {
         let script = AppUninstallEngine.finderDeleteScript(["/Applications/My \"Best\" App.app", "/tmp/a\\b"])
-        XCTAssertEqual(script, #"tell application "Finder" to delete {POSIX file "/Applications/My \"Best\" App.app", POSIX file "/tmp/a\\b"}"#)
+        XCTAssertEqual(script, "tell application \"Finder\"\nactivate\n" + #"delete {POSIX file "/Applications/My \"Best\" App.app", POSIX file "/tmp/a\\b"}"# + "\nend tell")
         // osascript must accept it (compile only, nothing runs).
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/osacompile")
@@ -226,7 +226,7 @@ final class AdminTrashScriptTests: XCTestCase {
         let script = AppUninstallEngine.adminTrashScript(
             ["/Applications/Taken.app", "/Library/Application Support/It's \"Mine\""], trash: trash, appName: "Taken",
             now: Date(timeIntervalSince1970: 0))
-        XCTAssertTrue(script.hasPrefix("do shell script \"/bin/mv -f '/Applications/Taken.app' '" + trash + "/Taken "))
+        XCTAssertTrue(script.hasPrefix("do shell script \"/bin/mv -n '/Applications/Taken.app' '" + trash + "/Taken "))
         XCTAssertTrue(script.contains("with administrator privileges"))
         XCTAssertTrue(script.contains(#"It'\\''s \"Mine\""#), script)
         let p = Process()

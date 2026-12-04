@@ -614,7 +614,8 @@ public struct NativeFileTableView: NSViewRepresentable {
             let itemID = cachedItems[row].id
             renameTimer = Timer.scheduledTimer(withTimeInterval: NSEvent.doubleClickInterval, repeats: false) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let self, self.panel.cursorItemID == itemID || self.cachedItems.indices.contains(row) else { return }
+                    // Only if the cursor is still on that file (a quick arrow key moved on: no rename).
+                    guard let self, self.panel.cursorItemID == itemID else { return }
                     self.panel.beginInlineRename(itemID: itemID)
                 }
             }

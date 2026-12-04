@@ -129,6 +129,19 @@ final class UpdateChecker: ObservableObject {
         guard let update = available, let zipURL = update.zipURL, installStatus == nil else {
             openReleasePage(); return
         }
+        if FileOperationManager.shared.isBusy || YouTubeDownloadManager.shared.hasActiveJobs {
+            report("Finish (or cancel) the running copy / download first, then install the update.")
+            return
+        }
+        // Translocated (run from Downloads / a disk image) or a folder we cannot write to: the swap
+        // would fail and the old version would come back, so send the user to the release page.
+        let target = Bundle.main.bundleURL
+        if target.path.contains("/AppTranslocation/")
+            || !FileManager.default.isWritableFile(atPath: target.deletingLastPathComponent().path) {
+            report("CZ.commander cannot replace itself here (\(target.deletingLastPathComponent().path)). Move it to Applications, or install with the command from the release page.")
+            openReleasePage()
+            return
+        }
         installStatus = "Downloading CZ.commander \(update.version)…"
         Task {
             do {
@@ -144,11 +157,16 @@ final class UpdateChecker: ObservableObject {
                 try fm.moveItem(at: tmpZip, to: zip)
 
                 installStatus = "Installing CZ.commander \(update.version)…"
-                let unpacked = work.appendingPathComponent("unpacked")
-                try Self.run("/usr/bin/ditto", ["-x", "-k", zip.path, unpacked.path])
-                guard let newApp = try fm.contentsOfDirectory(at: unpacked, includingPropertiesForKeys: nil)
-                    .first(where: { $0.pathExtension == "app" }) else { throw UpdateError.message("The download contains no app.") }
-                try Self.verifySameSigner(newApp: newApp)
+                // Unzipping and checking the signature take seconds: off the main thread.
+                let newApp = try await Task.detached(priority: .userInitiated) { () throws -> URL in
+                    let fm = FileManager.default
+                    let unpacked = work.appendingPathComponent("unpacked")
+                    try Self.run("/usr/bin/ditto", ["-x", "-k", zip.path, unpacked.path])
+                    guard let app = try fm.contentsOfDirectory(at: unpacked, includingPropertiesForKeys: nil)
+                        .first(where: { $0.pathExtension == "app" }) else { throw UpdateError.message("The download contains no app.") }
+                    try Self.verifySameSigner(newApp: app)
+                    return app
+                }.value
                 try Self.replaceAndRelaunch(newApp: newApp, work: work)
             } catch {
                 installStatus = nil
@@ -165,7 +183,7 @@ final class UpdateChecker: ObservableObject {
 
     /// The new bundle must satisfy the running app's designated requirement (same bundle id and
     /// same signing certificate), so only builds signed by the same identity can be installed.
-    private static func verifySameSigner(newApp: URL) throws {
+    nonisolated private static func verifySameSigner(newApp: URL) throws {
         var selfCode: SecCode?
         var requirement: SecRequirement?
         var staticSelf: SecStaticCode?
@@ -187,25 +205,36 @@ final class UpdateChecker: ObservableObject {
     /// A detached helper waits for this process to quit, swaps the bundle and opens the new app.
     private static func replaceAndRelaunch(newApp: URL, work: URL) throws {
         let target = Bundle.main.bundleURL
+        // Paths go in as arguments (never pasted into the script). The old bundle comes back only
+        // if the new one could not be copied, and a half-copied bundle is removed first.
         let script = """
         #!/bin/sh
-        while kill -0 \(ProcessInfo.processInfo.processIdentifier) 2>/dev/null; do sleep 0.2; done
-        rm -rf "\(target.path).old"
-        mv "\(target.path)" "\(target.path).old" && /usr/bin/ditto "\(newApp.path)" "\(target.path)" && rm -rf "\(target.path).old" || mv "\(target.path).old" "\(target.path)"
-        /usr/bin/xattr -dr com.apple.quarantine "\(target.path)" 2>/dev/null
-        open "\(target.path)"
-        rm -rf "\(work.path)"
+        PID="$1"; T="$2"; NEW="$3"; WORK="$4"
+        while kill -0 "$PID" 2>/dev/null; do sleep 0.2; done
+        rm -rf "$T.old"
+        if mv "$T" "$T.old"; then
+          if /usr/bin/ditto "$NEW" "$T"; then
+            rm -rf "$T.old"
+          else
+            rm -rf "$T"
+            mv "$T.old" "$T"
+          fi
+        fi
+        /usr/bin/xattr -dr com.apple.quarantine "$T" 2>/dev/null
+        open "$T"
+        rm -rf "$WORK"
         """
         let scriptURL = work.appendingPathComponent("install.sh")
         try script.write(to: scriptURL, atomically: true, encoding: .utf8)
         let helper = Process()
         helper.executableURL = URL(fileURLWithPath: "/bin/sh")
-        helper.arguments = [scriptURL.path]
+        helper.arguments = [scriptURL.path, String(ProcessInfo.processInfo.processIdentifier),
+                            target.path, newApp.path, work.path]
         try helper.run()
         NSApp.terminate(nil)
     }
 
-    private static func run(_ tool: String, _ args: [String]) throws {
+    nonisolated private static func run(_ tool: String, _ args: [String]) throws {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: tool)
         p.arguments = args

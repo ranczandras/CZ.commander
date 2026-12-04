@@ -84,6 +84,25 @@ public struct FileOperationOptions: Codable, Sendable {
     }
 }
 
+/// One of several files in flight at once.
+public struct TransferLane: Sendable, Equatable, Identifiable {
+    public let id: Int
+    public var name: String
+    public var bytes: Int64
+    public var total: Int64
+    public var bytesPerSecond: Double
+
+    public var fraction: Double { total > 0 ? min(1, Double(bytes) / Double(total)) : 0 }
+
+    public init(id: Int, name: String, bytes: Int64, total: Int64, bytesPerSecond: Double) {
+        self.id = id
+        self.name = name
+        self.bytes = bytes
+        self.total = total
+        self.bytesPerSecond = bytesPerSecond
+    }
+}
+
 public struct FileOperationProgress: Sendable {
     public var currentFileName: String
     public var processedFiles: Int
@@ -103,6 +122,9 @@ public struct FileOperationProgress: Sendable {
     public var isScanning: Bool = false
     /// Files left alone because the target existed (Skip / Skip all / older).
     public var skippedFiles: Int = 0
+    /// Files moving at the same time (parallel Dropbox transfers), each with its own bar.
+    /// Empty for ordinary one-at-a-time copies.
+    public var lanes: [TransferLane] = []
 
     public var currentFileFraction: Double {
         currentFileTotal > 0 ? min(1, Double(currentFileBytes) / Double(currentFileTotal)) : 0
@@ -516,14 +538,15 @@ public enum FileSystemEngine {
     ) throws {
         let fm = FileManager.default
         for path in paths {
-            // Clear immutable flag if present
-            chflags(path, 0)
+            // Clear the immutable flag if present (of a link itself, never its target).
+            lchflags(path, 0)
             if moveToTrash && !secureWipe {
-                let url = URL(fileURLWithPath: path)
+                // No silent fallback to a permanent delete: the user asked for the Trash.
                 do {
-                    try fm.trashItem(at: url, resultingItemURL: nil)
+                    try fm.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: nil)
                 } catch {
-                    try removeExistingUnlockingIfNeeded(atPath: path)
+                    throw NSError(domain: "CZCommander", code: 1, userInfo: [NSLocalizedDescriptionKey:
+                        "\"\((path as NSString).lastPathComponent)\" cannot be moved to the Trash here (\(error.localizedDescription)). Use Shift+F8 to delete it permanently."])
                 }
             } else {
                 if secureWipe {
@@ -558,9 +581,16 @@ public enum FileSystemEngine {
         }
     }
 
+    /// Clears a locked flag / read-only mode so the item can be replaced (links themselves only).
+    public static func unlockForReplace(atPath path: String) {
+        lchflags(path, 0)
+        lchmod(path, 0o700)
+    }
+
     public static func removeExistingUnlockingIfNeeded(atPath path: String) throws {
-        chflags(path, 0)
-        chmod(path, 0o700)
+        // l-variants: unlocking a symlink must not touch the file it points to.
+        lchflags(path, 0)
+        lchmod(path, 0o700)
         try FileManager.default.removeItem(atPath: path)
     }
 
@@ -592,6 +622,8 @@ public enum FileSystemEngine {
         // Unlock first if we need to modify attributes
         var currentStat = stat()
         let hasStat = lstat(path, &currentStat) == 0
+        // chmod/chflags/setAttributes follow links: a link inside the tree would change its target.
+        if hasStat && (currentStat.st_mode & S_IFMT) == S_IFLNK { return }
         if hasStat && (currentStat.st_flags & UInt32(UF_IMMUTABLE)) != 0 {
             chflags(path, currentStat.st_flags & ~UInt32(UF_IMMUTABLE))
         }
@@ -648,7 +680,7 @@ public enum FileSystemEngine {
 
     public static func loadDescriptionMap(inDirectory directoryPath: String) -> [String: String] {
         let descFile = (directoryPath as NSString).appendingPathComponent("descript.ion")
-        guard let content = try? String(contentsOfFile: descFile, encoding: .utf8) else {
+        guard let data = FileManager.default.contents(atPath: descFile), let content = decodeDescriptionFile(data) else {
             return [:]
         }
         var map: [String: String] = [:]
@@ -672,6 +704,16 @@ public enum FileSystemEngine {
             }
         }
         return map
+    }
+
+    /// descript.ion written by Total Commander on Windows is ANSI (cp1250 for Central Europe),
+    /// not UTF-8. Reading it as UTF-8 only would give an empty map, and saving one comment would
+    /// then wipe all the others.
+    static func decodeDescriptionFile(_ data: Data) -> String? {
+        if let s = String(data: data, encoding: .utf8) { return s }
+        let cp1250 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+            CFStringEncoding(CFStringEncodings.windowsLatin2.rawValue)))
+        return String(data: data, encoding: cp1250) ?? String(data: data, encoding: .windowsCP1252)
     }
 
     public static func setDescriptionComment(
@@ -709,30 +751,29 @@ public enum FileSystemEngine {
 
     // MARK: - Helpers
 
+    // Panels list folders on background threads at the same time: the caches (and the
+    // non-reentrant getpwuid / getgrgid) are used under one lock.
     nonisolated(unsafe) private static var uidCache: [uid_t: String] = [:]
     nonisolated(unsafe) private static var gidCache: [gid_t: String] = [:]
+    private static let nameCacheLock = NSLock()
 
     private static func userName(forUID uid: uid_t) -> String {
-        if let cached = uidCache[uid] { return cached }
-        let name: String
-        if let pw = getpwuid(uid), let cStr = pw.pointee.pw_name {
-            name = String(cString: cStr)
-        } else {
-            name = "\(uid)"
+        nameCacheLock.withLock {
+            if let cached = uidCache[uid] { return cached }
+            var name = "\(uid)"
+            if let pw = getpwuid(uid), let cStr = pw.pointee.pw_name { name = String(cString: cStr) }
+            uidCache[uid] = name
+            return name
         }
-        uidCache[uid] = name
-        return name
     }
 
     private static func groupName(forGID gid: gid_t) -> String {
-        if let cached = gidCache[gid] { return cached }
-        let name: String
-        if let gr = getgrgid(gid), let cStr = gr.pointee.gr_name {
-            name = String(cString: cStr)
-        } else {
-            name = "\(gid)"
+        nameCacheLock.withLock {
+            if let cached = gidCache[gid] { return cached }
+            var name = "\(gid)"
+            if let gr = getgrgid(gid), let cStr = gr.pointee.gr_name { name = String(cString: cStr) }
+            gidCache[gid] = name
+            return name
         }
-        gidCache[gid] = name
-        return name
     }
 }

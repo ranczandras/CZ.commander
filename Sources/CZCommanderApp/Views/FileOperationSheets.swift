@@ -122,6 +122,10 @@ public struct CopyMoveSheetView: View {
                     sourcePaths: sources.map { $0.fullPath },
                     archivePath: targetArchivePath
                 )
+                // F6: the originals go (to the Trash) once they are in the archive.
+                if isMove {
+                    try FileSystemEngine.deleteItems(atPaths: sources.map { $0.fullPath }, moveToTrash: true)
+                }
             } else {
                 let opts = FileOperationOptions(
                     targetMask: targetMask,

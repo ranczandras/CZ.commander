@@ -355,7 +355,7 @@ public enum SplitCombineEngine {
             )
         }
 
-        let outPath = (destinationDirectory as NSString).appendingPathComponent(targetFileName)
+        let outPath = try SafeOutput.path(in: destinationDirectory, name: targetFileName)
         try combinedData.write(to: URL(fileURLWithPath: outPath), options: .atomic)
 
         let actualCRC = String(format: "%08X", ChecksumEngine.crc32(ofData: combinedData))
@@ -457,12 +457,12 @@ public enum EncodeDecodeEngine {
 
         if ext == "uue" || (text.contains("begin ") && !ext.hasSuffix("xxe") && !text.contains("Content-Transfer-Encoding: base64")) {
             let (name, decoded) = decodeCustom6Bit(text: text, fallbackName: fallbackName, isXX: false)
-            let outPath = (destinationDirectory as NSString).appendingPathComponent(name)
+            let outPath = try SafeOutput.path(in: destinationDirectory, name: name)
             try decoded.write(to: URL(fileURLWithPath: outPath), options: .atomic)
             return outPath
         } else if ext == "xxe" {
             let (name, decoded) = decodeCustom6Bit(text: text, fallbackName: fallbackName, isXX: true)
-            let outPath = (destinationDirectory as NSString).appendingPathComponent(name)
+            let outPath = try SafeOutput.path(in: destinationDirectory, name: name)
             try decoded.write(to: URL(fileURLWithPath: outPath), options: .atomic)
             return outPath
         } else {
@@ -492,7 +492,7 @@ public enum EncodeDecodeEngine {
             guard let decoded = Data(base64Encoded: joinedB64, options: [.ignoreUnknownCharacters]) else {
                 throw NSError(domain: "CZCommander.Decode", code: 422, userInfo: [NSLocalizedDescriptionKey: "Invalid Base64 content"])
             }
-            let outPath = (destinationDirectory as NSString).appendingPathComponent(fileName)
+            let outPath = try SafeOutput.path(in: destinationDirectory, name: fileName)
             try decoded.write(to: URL(fileURLWithPath: outPath), options: .atomic)
             return outPath
         }
@@ -594,5 +594,18 @@ public enum EncodeDecodeEngine {
         }
 
         return (fileName, Data(outBytes))
+    }
+}
+
+enum SafeOutput {
+    /// Output names read from inside a file (uue "begin 644 name", MIME filename=, .crc filename=)
+    /// are untrusted: only the last path component is used (no "../../.zshrc"), and an existing
+    /// file is never overwritten silently (a numbered name is picked instead).
+    static func path(in directory: String, name: String) throws -> String {
+        let safe = (name.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).lastPathComponent
+        guard !safe.isEmpty, safe != ".", safe != "..", safe != "/" else {
+            throw NSError(domain: "CZCommander", code: 22, userInfo: [NSLocalizedDescriptionKey: "The file names no valid output file."])
+        }
+        return FileSystemEngine.uniqueFilePath(for: (directory as NSString).appendingPathComponent(safe))
     }
 }

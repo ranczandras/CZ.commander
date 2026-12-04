@@ -78,7 +78,7 @@ public enum DropboxTransfer {
         try await withThrowingTaskGroup(of: Void.self) { group in
             var running = 0
             for (index, file) in files.enumerated() {
-                try parallel.checkpoint()
+                try await parallel.checkpoint()
                 var target = (localDir as NSString).appendingPathComponent(file.relativePath)
 
                 // The file exists already: ask (or follow the chosen "… All" answer / policy).
@@ -112,8 +112,13 @@ public enum DropboxTransfer {
                 parallel.begin(index, name: (file.relativePath as NSString).lastPathComponent,
                                source: file.location.displayPath, target: finalTarget, total: file.size)
                 group.addTask {
-                    try await downloadFile(file, to: finalTarget, client: client, control: control) { written in
-                        parallel.written(index, written)
+                    do {
+                        try await downloadFile(file, to: finalTarget, client: client, control: control) { written in
+                            parallel.written(index, written)
+                        }
+                    } catch {
+                        parallel.abandon(index)
+                        throw error
                     }
                     parallel.finish(index, size: file.size)
                 }
@@ -122,6 +127,7 @@ public enum DropboxTransfer {
             try await group.waitForAll()
         }
         reporter.progress.currentFileName = ""
+        reporter.progress.lanes = []
         reporter.emit(force: true)
         return items.map { (localDir as NSString).appendingPathComponent($0.name) }
     }
@@ -135,6 +141,9 @@ public enum DropboxTransfer {
             var offset = (try? fm.attributesOfItem(atPath: part)[.size] as? NSNumber)?.int64Value ?? 0
             if offset > file.size { try? fm.removeItem(atPath: part); offset = 0 }
             if !fm.fileExists(atPath: part) { fm.createFile(atPath: part, contents: nil) }
+            // Cancelled right before the rename last time: the part file is already complete
+            // (asking for "bytes=size-" would get a 416 error on every run).
+            if offset == file.size && file.size > 0 { break }
 
             var request: URLRequest
             switch file.location {
@@ -165,8 +174,12 @@ public enum DropboxTransfer {
                 try await Task.sleep(nanoseconds: UInt64(attempt) * 2_000_000_000)
             }
         }
-        if fm.fileExists(atPath: target) { try? fm.removeItem(atPath: target) }
-        try fm.moveItem(atPath: part, toPath: target)
+        // The old target (overwrite was chosen) is replaced in one step, never removed first.
+        if fm.fileExists(atPath: target) {
+            _ = try fm.replaceItemAt(URL(fileURLWithPath: target), withItemAt: URL(fileURLWithPath: part))
+        } else {
+            try fm.moveItem(atPath: part, toPath: target)
+        }
         if let modified = file.modified {
             try? fm.setAttributes([.modificationDate: modified], ofItemAtPath: target)
         }
@@ -226,7 +239,7 @@ public enum DropboxTransfer {
 
         var createdFolders = Set<String>()
         for folder in folders {
-            try checkpoint(control, reporter)
+            try await checkpoint(control, reporter)
             do {
                 try await client.createFolder(folder)
                 createdFolders.insert(folder.token)
@@ -251,7 +264,7 @@ public enum DropboxTransfer {
         try await withThrowingTaskGroup(of: Void.self) { group in
             var running = 0
             for (index, file) in files.enumerated() {
-                try parallel.checkpoint()
+                try await parallel.checkpoint()
                 var mode = "add"
                 var autorename = false
                 if let found = await existingEntry(file.remote), !found.isFolder {
@@ -280,9 +293,14 @@ public enum DropboxTransfer {
                                source: file.local, target: file.remote.displayPath, total: file.size)
                 let (m, auto) = (mode, autorename)
                 group.addTask {
-                    try await uploadFile(local: file.local, remote: file.remote, size: file.size, mode: m, autorename: auto,
-                                         client: client, control: control) { sent in
-                        parallel.written(index, sent)
+                    do {
+                        try await uploadFile(local: file.local, remote: file.remote, size: file.size, mode: m,
+                                             autorename: auto, client: client, control: control) { sent in
+                            parallel.written(index, sent)
+                        }
+                    } catch {
+                        parallel.abandon(index)
+                        throw error
                     }
                     parallel.finish(index, size: file.size)
                 }
@@ -290,6 +308,7 @@ public enum DropboxTransfer {
             }
             try await group.waitForAll()
         }
+        reporter.progress.lanes = []
         reporter.emit(force: true)
     }
 
@@ -316,7 +335,7 @@ public enum DropboxTransfer {
         var sessionID: String?
         while offset < size {
             if let control {
-                guard control.checkpoint() else { throw TransferCancelledError() }
+                guard await control.waitWhilePaused() else { throw TransferCancelledError() }
             }
             if Task.isCancelled { throw TransferCancelledError() }
             guard let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty else { break }
@@ -369,7 +388,7 @@ public enum DropboxTransfer {
         let reporter = TransferReporter(handler: progress)
         reporter.progress.totalFiles = items.count
         for item in items {
-            try checkpoint(control, reporter)
+            try await checkpoint(control, reporter)
             let target = destination.appending(item.name)
             reporter.progress.currentFileName = item.name
             reporter.progress.currentSourcePath = item.location.displayPath
@@ -383,10 +402,10 @@ public enum DropboxTransfer {
 
     // MARK: Helpers
 
-    static func checkpoint(_ control: TransferControl?, _ reporter: TransferReporter) throws {
+    static func checkpoint(_ control: TransferControl?, _ reporter: TransferReporter) async throws {
         guard let control else { return }
         if control.isPaused { reporter.notePaused(true); reporter.emit(force: true) }
-        let ok = control.checkpoint()
+        let ok = await control.waitWhilePaused()
         reporter.notePaused(false)
         if !ok { throw TransferCancelledError() }
     }
@@ -407,14 +426,28 @@ public enum DropboxTransfer {
     }
 }
 
-/// Progress of several files moving at once, folded into one report (thread-safe).
+/// Progress of several files moving at once (thread-safe). Every file in flight gets its own
+/// lane (name, bytes, speed); the totals cover all of them.
 final class ParallelProgress: @unchecked Sendable {
     private struct Active {
         let name: String
         let source: String
         let target: String
         let total: Int64
-        var written: Int64
+        var written: Int64 = 0
+        var speed: Double = 0
+        var sampleTime: TimeInterval
+        var sampleBytes: Int64 = 0
+
+        /// Smoothed bytes/second, resampled at most twice a second.
+        mutating func sample(at t: TimeInterval) {
+            let dt = t - sampleTime
+            guard dt >= 0.5 else { return }
+            let instant = Double(written - sampleBytes) / dt
+            speed = speed == 0 ? instant : speed * 0.5 + instant * 0.5
+            sampleTime = t
+            sampleBytes = written
+        }
     }
 
     private let lock = NSLock()
@@ -431,14 +464,17 @@ final class ParallelProgress: @unchecked Sendable {
 
     func begin(_ id: Int, name: String, source: String, target: String, total: Int64) {
         lock.withLock {
-            active[id] = Active(name: name, source: source, target: target, total: total, written: 0)
+            active[id] = Active(name: name, source: source, target: target, total: total,
+                                sampleTime: reporter.now)
             publish(force: true)
         }
     }
 
     func written(_ id: Int, _ bytes: Int64) {
         lock.withLock {
+            guard active[id] != nil else { return }
             active[id]?.written = bytes
+            active[id]?.sample(at: reporter.now)
             publish(force: false)
         }
     }
@@ -448,6 +484,14 @@ final class ParallelProgress: @unchecked Sendable {
             active[id] = nil
             completedBytes += size
             reporter.progress.processedFiles += 1
+            publish(force: true)
+        }
+    }
+
+    /// A file that failed or was cancelled: its partial bytes leave the total.
+    func abandon(_ id: Int) {
+        lock.withLock {
+            active[id] = nil
             publish(force: true)
         }
     }
@@ -462,36 +506,38 @@ final class ParallelProgress: @unchecked Sendable {
     }
 
     /// Waits while paused; throws when cancelled.
-    func checkpoint() throws {
+    func checkpoint() async throws {
         guard let control else { return }
         if control.isPaused {
             lock.withLock { reporter.notePaused(true); reporter.emit(force: true) }
         }
-        let ok = control.checkpoint()
+        let ok = await control.waitWhilePaused()
         lock.withLock { reporter.notePaused(false) }
         if !ok { throw TransferCancelledError() }
     }
 
-    /// Under the lock: one file shows like before; several show "4 files: a, b, …" with their
-    /// combined bytes in the file bar.
+    /// Under the lock. One file shows like an ordinary copy; several get a lane each.
     private func publish(force: Bool) {
-        let files = active.keys.sorted().compactMap { active[$0] }
+        let ids = active.keys.sorted()
+        let files = ids.compactMap { active[$0] }
         var p = reporter.progress
         p.processedBytes = completedBytes + files.reduce(0) { $0 + $1.written }
-        if files.count == 1, let f = files.first {
-            p.currentFileName = f.name
-            p.currentSourcePath = f.source
-            p.currentDestinationPath = f.target
-        } else if let first = files.first {
-            let names = files.prefix(3).map(\.name).joined(separator: ", ") + (files.count > 3 ? ", …" : "")
-            p.currentFileName = "\(files.count) files at once: " + names
+        if let first = files.first {
+            p.currentFileName = files.count == 1 ? first.name : "\(files.count) files at once"
             p.currentSourcePath = first.source
             p.currentDestinationPath = first.target
         }
         p.currentFileBytes = files.reduce(0) { $0 + $1.written }
         p.currentFileTotal = files.reduce(0) { $0 + $1.total }
+        let paused = control?.isPaused == true
+        p.lanes = files.count > 1
+            ? zip(ids, files).map { id, f in
+                TransferLane(id: id, name: f.name, bytes: f.written, total: f.total,
+                             bytesPerSecond: paused ? 0 : f.speed)
+            }
+            : []
         reporter.progress = p
-        reporter.notePaused(control?.isPaused == true)
+        reporter.notePaused(paused)
         reporter.emit(force: force)
     }
 }
@@ -504,6 +550,8 @@ final class StreamingDownload: NSObject, URLSessionDataDelegate, @unchecked Send
     private var continuation: CheckedContinuation<Void, Error>?
     private var status = 0
     private var errorBody = Data()
+    /// Writing to disk failed (disk full …): reported as that error, not as "cancelled".
+    private var writeError: Error?
     private let lock = NSLock()
 
     private init(handle: FileHandle, startOffset: Int64, onProgress: @escaping (Int64) -> Void) {
@@ -571,6 +619,7 @@ final class StreamingDownload: NSObject, URLSessionDataDelegate, @unchecked Send
             written += Int64(data.count)
             onProgress(written)
         } catch {
+            writeError = error
             dataTask.cancel()
         }
     }
@@ -580,7 +629,9 @@ final class StreamingDownload: NSObject, URLSessionDataDelegate, @unchecked Send
         let cont = continuation
         continuation = nil
         lock.unlock()
-        if let error {
+        if let writeError {
+            cont?.resume(throwing: writeError)
+        } else if let error {
             if (error as NSError).code == NSURLErrorCancelled {
                 cont?.resume(throwing: TransferCancelledError())
             } else {

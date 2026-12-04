@@ -197,6 +197,32 @@ public enum AppUninstallEngine {
     /// `do shell script "mv …" with administrator privileges`, every path single-quoted for the
     /// shell and the whole command escaped for AppleScript. Names already in the Trash get a
     /// time suffix like Finder's.
+    /// `id` appears in `name` as a whole id: not as the start of a longer one (com.foo.app2 and
+    /// com.google.Chrome.canary belong to other apps), while com.foo.app.plist / .helper are its own.
+    static func containsWholeID(_ name: String, _ id: String) -> Bool {
+        var searchStart = name.startIndex
+        while let r = name.range(of: id, range: searchStart..<name.endIndex) {
+            let beforeOK = r.lowerBound == name.startIndex || !isIDChar(name[name.index(before: r.lowerBound)])
+            let after = name[r.upperBound...]
+            let afterOK: Bool
+            if after.isEmpty {
+                afterOK = true
+            } else if after.first == "." {
+                // .plist, .helper, .updater … are this app's; .canary, .beta … are sibling apps.
+                let suffix = after.dropFirst().prefix { isIDChar($0) }.lowercased()
+                afterOK = !["canary", "beta", "alpha", "dev", "nightly", "preview", "insiders",
+                            "insider", "debug", "test", "edu", "lite", "pro", "free"].contains(suffix)
+            } else {
+                afterOK = !isIDChar(after.first!)
+            }
+            if beforeOK && afterOK { return true }
+            searchStart = r.upperBound
+        }
+        return false
+    }
+
+    private static func isIDChar(_ c: Character) -> Bool { c.isLetter || c.isNumber || c == "-" || c == "_" }
+
     public static func adminTrashScript(_ paths: [String], trash: String, appName: String, now: Date = Date()) -> String {
         func shellQuote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
         let stamp: String = {
@@ -209,14 +235,17 @@ public enum AppUninstallEngine {
         for path in paths {
             let name = (path as NSString).lastPathComponent
             var target = (trash as NSString).appendingPathComponent(name)
-            if FileManager.default.fileExists(atPath: target) || used.contains(target) {
+            // Never reuse a name (on disk or earlier in this run): `mv` as root would replace it.
+            var n = 1
+            while FileManager.default.fileExists(atPath: target) || used.contains(target) {
                 let ext = (name as NSString).pathExtension
                 let base = (name as NSString).deletingPathExtension
-                let renamed = base + " " + stamp + (ext.isEmpty ? "" : "." + ext)
+                let renamed = base + " " + stamp + (n > 1 ? " \(n)" : "") + (ext.isEmpty ? "" : "." + ext)
                 target = (trash as NSString).appendingPathComponent(renamed)
+                n += 1
             }
             used.insert(target)
-            commands.append("/bin/mv -f " + shellQuote(path) + " " + shellQuote(target))
+            commands.append("/bin/mv -n " + shellQuote(path) + " " + shellQuote(target))
         }
         let shell = commands.joined(separator: " && ")
         func appleQuote(_ s: String) -> String {
@@ -231,7 +260,9 @@ public enum AppUninstallEngine {
         func quoted(_ p: String) -> String {
             "POSIX file \"" + p.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
         }
-        return "tell application \"Finder\" to delete {" + paths.map(quoted).joined(separator: ", ") + "}"
+        // Finder comes to the front first: its password / Touch ID prompt only reads the
+        // fingerprint while it is the active window.
+        return "tell application \"Finder\"\nactivate\ndelete {" + paths.map(quoted).joined(separator: ", ") + "}\nend tell"
     }
 
     /// osascript error when the user has not allowed CZ.commander to control Finder.
@@ -367,7 +398,7 @@ public enum AppUninstallEngine {
         func containedID(_ name: String) -> (own: Bool, any: Bool) {
             let n = name.lowercased()
             let hits = ids.filter { n.contains($0) }
-            return (hits.contains { !foreignIDs.contains($0) }, !hits.isEmpty)
+            return (hits.contains { !foreignIDs.contains($0) && AppUninstallEngine.containsWholeID(n, $0) }, !hits.isEmpty)
         }
 
         func containsID(_ name: String) -> Bool { containedID(name).any }
