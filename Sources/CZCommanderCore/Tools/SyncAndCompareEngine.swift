@@ -54,6 +54,9 @@ public struct SyncExecutionResult: Sendable {
     public let copiedRightToLeft: Int
     public let deletedFromRight: Int
     public let totalBytesTransferred: Int64
+    /// Right-side files that could not be moved to the Trash (e.g. a network share without a
+    /// Trash). They are left in place, never deleted permanently.
+    public var notTrashed: [String] = []
 }
 
 public enum DirectorySyncEngine {
@@ -69,6 +72,20 @@ public enum DirectorySyncEngine {
         // An unreadable left folder (offline volume, no permission) looks empty: it must never turn
         // every right-side file into "delete".
         let leftReadable = (try? FileManager.default.contentsOfDirectory(atPath: stdLeft)) != nil
+        // The same for a subfolder: one that exists on the left but cannot be listed is skipped
+        // silently by the walk, so its right-side files must not be deleted either.
+        var readableCache: [String: Bool] = [:]
+        func leftFolderReadable(_ rel: String) -> Bool {
+            let dir = (rel as NSString).deletingLastPathComponent
+            if dir.isEmpty { return true }
+            if let known = readableCache[dir] { return known }
+            let full = (stdLeft as NSString).appendingPathComponent(dir)
+            var st = stat()
+            let ok = (lstat(full, &st) != 0 && errno == ENOENT)   // gone on the left: delete intended
+                || (try? FileManager.default.contentsOfDirectory(atPath: full)) != nil
+            readableCache[dir] = ok
+            return ok
+        }
         let leftMap = collectRelativeFileMap(root: stdLeft, recursive: options.includeSubdirs, matcher: matcher)
         let rightMap = collectRelativeFileMap(root: stdRight, recursive: options.includeSubdirs, matcher: matcher)
 
@@ -92,7 +109,7 @@ public enum DirectorySyncEngine {
                 right: rItem,
                 options: options
             )
-            if direction == .deleteRight && !leftReadable { direction = .skip }
+            if direction == .deleteRight && (!leftReadable || !leftFolderReadable(relPath)) { direction = .skip }
             entries.append(
                 SyncComparisonEntry(
                     id: relPath,
@@ -217,6 +234,7 @@ public enum DirectorySyncEngine {
         var copiedLR = 0
         var copiedRL = 0
         var deletedR = 0
+        var notTrashed: [String] = []
         var transferredBytes: Int64 = 0
 
         for entry in entries {
@@ -256,8 +274,13 @@ public enum DirectorySyncEngine {
                 // To the Trash (restorable), never a permanent delete.
                 var st = stat()
                 if lstat(rightTarget, &st) == 0 {
-                    try fm.trashItem(at: URL(fileURLWithPath: rightTarget), resultingItemURL: nil)
-                    deletedR += 1
+                    // One file that cannot go to the Trash must not stop the rest of the sync.
+                    do {
+                        try fm.trashItem(at: URL(fileURLWithPath: rightTarget), resultingItemURL: nil)
+                        deletedR += 1
+                    } catch {
+                        notTrashed.append(rightTarget)
+                    }
                 }
 
             case .equal, .unequal, .skip:
@@ -269,7 +292,8 @@ public enum DirectorySyncEngine {
             copiedLeftToRight: copiedLR,
             copiedRightToLeft: copiedRL,
             deletedFromRight: deletedR,
-            totalBytesTransferred: transferredBytes
+            totalBytesTransferred: transferredBytes,
+            notTrashed: notTrashed
         )
     }
 }

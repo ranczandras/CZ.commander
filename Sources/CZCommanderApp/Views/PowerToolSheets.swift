@@ -600,6 +600,7 @@ public struct SynchronizeDirectoriesSheetView: View {
                         do {
                             let res = try DirectorySyncEngine.executeSync(entries: work, leftRoot: left, rightRoot: right)
                             banner = "Sync complete: -> \(res.copiedLeftToRight), <- \(res.copiedRightToLeft), to Trash: \(res.deletedFromRight)"
+                                + (res.notTrashed.isEmpty ? "" : " — \(res.notTrashed.count) file(s) could not be moved to the Trash and were kept")
                         } catch {
                             banner = error.localizedDescription
                         }

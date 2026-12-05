@@ -422,6 +422,8 @@ public enum TransferEngine {
     struct ResolvedTarget {
         let path: String
         var backup: String? = nil
+        /// BSD flags (locked, hidden) of the replaced file, put back when it is restored.
+        var flags: UInt32 = 0
 
         func commit() {
             if let backup { try? FileSystemEngine.removeExistingUnlockingIfNeeded(atPath: backup) }
@@ -431,7 +433,7 @@ public enum TransferEngine {
             guard let backup else { return }
             var st = stat()
             if lstat(path, &st) == 0 { return }  // something is there: leave both alone
-            _ = Darwin.rename(backup, path)
+            if Darwin.rename(backup, path) == 0, flags != 0 { _ = lchflags(path, flags) }
         }
     }
 
@@ -475,18 +477,24 @@ public enum TransferEngine {
             let backup = (dir as NSString).appendingPathComponent(".czbackup-\(UUID().uuidString)-" + (dst as NSString).lastPathComponent)
             lchflags(dst, 0)
             if Darwin.rename(dst, backup) == 0 {
-                return ResolvedTarget(path: dst, backup: backup)
+                return ResolvedTarget(path: dst, backup: backup, flags: UInt32(dstStat.st_flags))
             }
             try FileSystemEngine.removeExistingUnlockingIfNeeded(atPath: dst)
             return ResolvedTarget(path: dst)
         }
     }
 
-    /// Same file system object (device + inode), whatever the spelling of the two paths.
+    /// The same directory entry written two ways (letter case, Unicode form, symlinked parent):
+    /// same file system object (device + inode) in the same folder. A hard link elsewhere (same
+    /// inode, other folder) is a different entry and goes through the normal conflict handling.
     static func isSameItem(_ a: String, _ b: String) -> Bool {
-        var sa = stat(), sb = stat()
-        guard lstat(a, &sa) == 0, lstat(b, &sb) == 0 else { return false }
-        return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino
+        func sameObject(_ x: String, _ y: String, follow: Bool) -> Bool {
+            var sx = stat(), sy = stat()
+            let ok = follow ? (stat(x, &sx) == 0 && stat(y, &sy) == 0) : (lstat(x, &sx) == 0 && lstat(y, &sy) == 0)
+            return ok && sx.st_dev == sy.st_dev && sx.st_ino == sy.st_ino
+        }
+        guard sameObject(a, b, follow: false) else { return false }
+        return sameObject((a as NSString).deletingLastPathComponent, (b as NSString).deletingLastPathComponent, follow: true)
     }
 
     /// True when `path` is `folder` or lies somewhere below it (checked by identity, walking up).

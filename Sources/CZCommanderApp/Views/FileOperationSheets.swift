@@ -332,6 +332,7 @@ public struct PackFilesSheetView: View {
                 Spacer()
                 Button("Cancel") { dismiss() }
                     .keyboardShortcut(.cancelAction)
+                    .disabled(isPacking)   // the pack cannot be stopped halfway
                 if isPacking { ProgressView().controlSize(.small) }
                 Button("Pack (OK)") {
                     let opts = PackOptions(
@@ -359,6 +360,8 @@ public struct PackFilesSheetView: View {
                             isPacking = false
                             viewModel.leftPanel.reload()
                             viewModel.rightPanel.reload()
+                            // Close only this dialog: never another one opened meanwhile.
+                            guard case .packDialog = viewModel.activeSheet else { return }
                             if let message { errorMessage = message } else { dismiss() }
                         }
                     }
