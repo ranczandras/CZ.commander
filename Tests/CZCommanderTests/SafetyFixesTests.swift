@@ -148,4 +148,51 @@ final class SafetyFixesTests: XCTestCase {
         let entries = DirectorySyncEngine.compareDirectories(leftRoot: root + "/missing", rightRoot: root + "/right", options: options)
         XCTAssertFalse(entries.contains { $0.direction == .deleteRight })
     }
+
+    func testSplitStreamsAndKeepsTCFormat() throws {
+        let payload = Data((0..<2500).map { UInt8($0 & 0xFF) })
+        fm.createFile(atPath: root + "/big.bin", contents: payload)
+        let parts = try SplitCombineEngine.splitFile(atPath: root + "/big.bin", toDirectory: root + "/out", bytesPerPart: 1000)
+        XCTAssertEqual(parts.map { ($0 as NSString).lastPathComponent },
+                       ["big.bin.001", "big.bin.002", "big.bin.003", "big.bin.crc"])
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: parts[2])).count, 500)
+        let crc = String(format: "%08X", ChecksumEngine.crc32(ofData: payload))
+        XCTAssertEqual(try String(contentsOfFile: parts[3], encoding: .utf8),
+                       "filename=big.bin\nsize=2500\ncrc32=\(crc)\n")
+        // Exact multiple: no empty trailing part.
+        let exact = try SplitCombineEngine.splitFile(atPath: root + "/big.bin", toDirectory: root + "/exact", bytesPerPart: 500)
+        XCTAssertEqual(exact.count, 6)
+        let res = try SplitCombineEngine.combineFiles(startingFromPath: parts[0], toDirectory: root + "/joined")
+        XCTAssertTrue(res.crcVerified)
+        XCTAssertEqual(res.totalBytes, 2500)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: res.outputFilePath)), payload)
+        let leftovers = try fm.contentsOfDirectory(atPath: root + "/out").filter { $0.hasPrefix(".czc-") }
+        XCTAssertEqual(leftovers, [])
+    }
+
+    func testSplitNeverOverwritesExistingParts() throws {
+        fm.createFile(atPath: root + "/f.bin", contents: Data(repeating: 7, count: 300))
+        write("out/f.bin.003", "keep")
+        XCTAssertThrowsError(try SplitCombineEngine.splitFile(atPath: root + "/f.bin", toDirectory: root + "/out", bytesPerPart: 100))
+        XCTAssertEqual(try String(contentsOfFile: root + "/out/f.bin.003", encoding: .utf8), "keep")
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: root + "/out"), ["f.bin.003"])
+
+        write("out2/f.bin.crc", "keep")
+        XCTAssertThrowsError(try SplitCombineEngine.splitFile(atPath: root + "/f.bin", toDirectory: root + "/out2", bytesPerPart: 100))
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: root + "/out2"), ["f.bin.crc"])
+    }
+
+    func testEncodeNeverOverwritesAndDecodePicksFreeName() throws {
+        write("doc.txt", "hello")
+        write("enc/doc.txt.b64", "keep")
+        XCTAssertThrowsError(try EncodeDecodeEngine.encodeFile(atPath: root + "/doc.txt", toDirectory: root + "/enc", format: .mimeBase64))
+        XCTAssertEqual(try String(contentsOfFile: root + "/enc/doc.txt.b64", encoding: .utf8), "keep")
+
+        let encoded = try EncodeDecodeEngine.encodeFile(atPath: root + "/doc.txt", toDirectory: root + "/enc2", format: .uuencode)
+        write("dec/doc.txt", "keep")
+        let decoded = try EncodeDecodeEngine.decodeFile(atPath: encoded, toDirectory: root + "/dec")
+        XCTAssertNotEqual(decoded, root + "/dec/doc.txt")
+        XCTAssertEqual(try String(contentsOfFile: root + "/dec/doc.txt", encoding: .utf8), "keep")
+        XCTAssertEqual(try String(contentsOfFile: decoded, encoding: .utf8), "hello")
+    }
 }

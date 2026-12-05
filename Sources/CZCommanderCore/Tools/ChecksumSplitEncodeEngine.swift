@@ -297,42 +297,91 @@ public enum SplitCombineEngine {
             try fm.createDirectory(atPath: destinationDirectory, withIntermediateDirectories: true)
         }
 
-        let data = try Data(contentsOf: URL(fileURLWithPath: sourceFilePath))
         let baseName = (sourceFilePath as NSString).lastPathComponent
-        let fullCRC = String(format: "%08X", ChecksumEngine.crc32(ofData: data))
+        func partPath(_ number: Int) -> String {
+            (destinationDirectory as NSString).appendingPathComponent("\(baseName).\(String(format: "%03d", number))")
+        }
+        let crcPath = (destinationDirectory as NSString).appendingPathComponent("\(baseName).crc")
 
-        var createdPaths: [String] = []
-        var offset = 0
-        var partNumber = 1
+        // Never overwrite: check every part name this split will produce (and the .crc) before
+        // writing anything.
+        let sourceSize = ((try fm.attributesOfItem(atPath: sourceFilePath))[.size] as? NSNumber)?.int64Value ?? 0
+        let expectedParts = max(1, Int((sourceSize + Int64(bytesPerPart) - 1) / Int64(bytesPerPart)))
+        for number in 1...expectedParts { try SafeOutput.ensureAbsent(partPath(number)) }
+        if createCRCFile { try SafeOutput.ensureAbsent(crcPath) }
 
-        if data.isEmpty {
-            let partPath = (destinationDirectory as NSString).appendingPathComponent(String(format: "%@.001", baseName))
-            try Data().write(to: URL(fileURLWithPath: partPath))
-            createdPaths.append(partPath)
-        } else {
-            while offset < data.count {
-                let end = min(data.count, offset + bytesPerPart)
-                let slice = data.subdata(in: offset..<end)
-                let extStr = String(format: "%03d", partNumber)
-                let partPath = (destinationDirectory as NSString).appendingPathComponent("\(baseName).\(extStr)")
-                try slice.write(to: URL(fileURLWithPath: partPath), options: .atomic)
-                createdPaths.append(partPath)
-                offset = end
+        guard let input = FileHandle(forReadingAtPath: sourceFilePath) else {
+            throw NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoSuchFileError,
+                          userInfo: [NSLocalizedDescriptionKey: "Cannot open \(baseName)", NSFilePathErrorKey: sourceFilePath])
+        }
+        defer { try? input.close() }
+
+        // Streamed: parts are written to temporary files in the destination folder and moved to
+        // their final names only once everything was written.
+        var pending: [(temp: String, final: String)] = []
+        var committed: [String] = []
+        do {
+            var crc: UInt32 = 0xFFFFFFFF
+            var totalBytes = 0
+            var partNumber = 1
+            var reachedEOF = false
+            while !reachedEOF {
+                let (temp, output) = try SafeOutput.createTemporaryFile(in: destinationDirectory)
+                pending.append((temp, partPath(partNumber)))
+                var written = 0
+                do {
+                    while written < bytesPerPart {
+                        let count = try autoreleasepool { () throws -> Int in
+                            let chunk = try input.read(upToCount: min(SafeOutput.chunkSize, bytesPerPart - written)) ?? Data()
+                            if chunk.isEmpty { return 0 }
+                            try output.write(contentsOf: chunk)
+                            crc = ChecksumEngine.crc32Update(crc, chunk)
+                            return chunk.count
+                        }
+                        if count == 0 { reachedEOF = true; break }
+                        written += count
+                    }
+                } catch {
+                    try? output.close()
+                    throw error
+                }
+                try output.close()
+                if written == 0 && partNumber > 1 {
+                    // The previous part ended exactly at EOF: no empty trailing part.
+                    try? fm.removeItem(atPath: temp)
+                    pending.removeLast()
+                    break
+                }
+                totalBytes += written
                 partNumber += 1
             }
+
+            if createCRCFile {
+                let fullCRC = String(format: "%08X", ChecksumEngine.crc32Final(crc))
+                let crcContent = [
+                    "filename=\(baseName)",
+                    "size=\(totalBytes)",
+                    "crc32=\(fullCRC)"
+                ].joined(separator: "\n") + "\n"
+                let (temp, output) = try SafeOutput.createTemporaryFile(in: destinationDirectory)
+                pending.append((temp, crcPath))
+                do { try output.write(contentsOf: Data(crcContent.utf8)) } catch { try? output.close(); throw error }
+                try output.close()
+            }
+
+            for item in pending {
+                try SafeOutput.commit(item.temp, to: item.final)
+                committed.append(item.final)
+            }
+        } catch {
+            // Remove partial output: temporaries, and parts already moved into place (they did not
+            // exist before: commit never replaces a file).
+            for item in pending { try? fm.removeItem(atPath: item.temp) }
+            for path in committed { try? fm.removeItem(atPath: path) }
+            throw error
         }
 
-        if createCRCFile {
-            let crcPath = (destinationDirectory as NSString).appendingPathComponent("\(baseName).crc")
-            let crcContent = [
-                "filename=\(baseName)",
-                "size=\(data.count)",
-                "crc32=\(fullCRC)"
-            ].joined(separator: "\n") + "\n"
-            try crcContent.write(toFile: crcPath, atomically: true, encoding: .utf8)
-            createdPaths.append(crcPath)
-        }
-
+        let createdPaths = pending.map { $0.final }
         return createdPaths
     }
 
@@ -372,19 +421,16 @@ public enum SplitCombineEngine {
             }
         }
 
-        var combinedData = Data()
+        var partPaths: [String] = []
         var partIndex = 1
-        var partsFound = 0
-
         while true {
             let partName = String(format: "%@.%03d", basePrefix, partIndex)
             let partPath = (sourceDir as NSString).appendingPathComponent(partName)
             guard fm.fileExists(atPath: partPath) else { break }
-            let partData = try Data(contentsOf: URL(fileURLWithPath: partPath))
-            combinedData.append(partData)
-            partsFound += 1
+            partPaths.append(partPath)
             partIndex += 1
         }
+        let partsFound = partPaths.count
 
         guard partsFound > 0 else {
             throw NSError(
@@ -395,14 +441,49 @@ public enum SplitCombineEngine {
         }
 
         let outPath = try SafeOutput.path(in: destinationDirectory, name: targetFileName)
-        try combinedData.write(to: URL(fileURLWithPath: outPath), options: .atomic)
 
-        let actualCRC = String(format: "%08X", ChecksumEngine.crc32(ofData: combinedData))
+        // Streamed into a temporary file next to the output; moved into place only on success.
+        var crc: UInt32 = 0xFFFFFFFF
+        var totalBytes: Int64 = 0
+        let (temp, output) = try SafeOutput.createTemporaryFile(in: destinationDirectory)
+        do {
+            do {
+                for partPath in partPaths {
+                    guard let input = FileHandle(forReadingAtPath: partPath) else {
+                        throw NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoSuchFileError,
+                                      userInfo: [NSLocalizedDescriptionKey: "Cannot open \((partPath as NSString).lastPathComponent)",
+                                                 NSFilePathErrorKey: partPath])
+                    }
+                    defer { try? input.close() }
+                    while true {
+                        let count = try autoreleasepool { () throws -> Int in
+                            let chunk = try input.read(upToCount: SafeOutput.chunkSize) ?? Data()
+                            if chunk.isEmpty { return 0 }
+                            try output.write(contentsOf: chunk)
+                            crc = ChecksumEngine.crc32Update(crc, chunk)
+                            return chunk.count
+                        }
+                        if count == 0 { break }
+                        totalBytes += Int64(count)
+                    }
+                }
+            } catch {
+                try? output.close()
+                throw error
+            }
+            try output.close()
+            try SafeOutput.commit(temp, to: outPath)
+        } catch {
+            try? fm.removeItem(atPath: temp)
+            throw error
+        }
+
+        let actualCRC = String(format: "%08X", ChecksumEngine.crc32Final(crc))
         let crcOK = expectedCRC == nil || expectedCRC?.uppercased() == actualCRC.uppercased()
 
         return CombineResult(
             outputFilePath: outPath,
-            totalBytes: Int64(combinedData.count),
+            totalBytes: totalBytes,
             partsCombined: partsFound,
             crcVerified: crcOK,
             expectedCRC: expectedCRC,
@@ -453,6 +534,7 @@ public enum EncodeDecodeEngine {
         let data = try Data(contentsOf: URL(fileURLWithPath: sourcePath))
         let fileName = (sourcePath as NSString).lastPathComponent
         let outPath = (destinationDirectory as NSString).appendingPathComponent("\(fileName).\(format.fileExtension)")
+        try SafeOutput.ensureAbsent(outPath)
 
         switch format {
         case .mimeBase64:
@@ -466,15 +548,15 @@ public enum EncodeDecodeEngine {
                 b64,
                 ""
             ].joined(separator: "\n")
-            try header.write(toFile: outPath, atomically: true, encoding: .utf8)
+            try SafeOutput.write(Data(header.utf8), to: outPath)
 
         case .uuencode:
             let encoded = encodeCustom6Bit(data: data, fileName: fileName, isXX: false)
-            try encoded.write(toFile: outPath, atomically: true, encoding: .utf8)
+            try SafeOutput.write(Data(encoded.utf8), to: outPath)
 
         case .xxencode:
             let encoded = encodeCustom6Bit(data: data, fileName: fileName, isXX: true)
-            try encoded.write(toFile: outPath, atomically: true, encoding: .utf8)
+            try SafeOutput.write(Data(encoded.utf8), to: outPath)
         }
 
         return outPath
@@ -497,12 +579,12 @@ public enum EncodeDecodeEngine {
         if ext == "uue" || (text.contains("begin ") && !ext.hasSuffix("xxe") && !text.contains("Content-Transfer-Encoding: base64")) {
             let (name, decoded) = decodeCustom6Bit(text: text, fallbackName: fallbackName, isXX: false)
             let outPath = try SafeOutput.path(in: destinationDirectory, name: name)
-            try decoded.write(to: URL(fileURLWithPath: outPath), options: .atomic)
+            try SafeOutput.write(decoded, to: outPath)
             return outPath
         } else if ext == "xxe" {
             let (name, decoded) = decodeCustom6Bit(text: text, fallbackName: fallbackName, isXX: true)
             let outPath = try SafeOutput.path(in: destinationDirectory, name: name)
-            try decoded.write(to: URL(fileURLWithPath: outPath), options: .atomic)
+            try SafeOutput.write(decoded, to: outPath)
             return outPath
         } else {
             // MIME Base64
@@ -532,7 +614,7 @@ public enum EncodeDecodeEngine {
                 throw NSError(domain: "CZCommander.Decode", code: 422, userInfo: [NSLocalizedDescriptionKey: "Invalid Base64 content"])
             }
             let outPath = try SafeOutput.path(in: destinationDirectory, name: fileName)
-            try decoded.write(to: URL(fileURLWithPath: outPath), options: .atomic)
+            try SafeOutput.write(decoded, to: outPath)
             return outPath
         }
     }
@@ -646,5 +728,56 @@ enum SafeOutput {
             throw NSError(domain: "CZCommander", code: 22, userInfo: [NSLocalizedDescriptionKey: "The file names no valid output file."])
         }
         return FileSystemEngine.uniqueFilePath(for: (directory as NSString).appendingPathComponent(safe))
+    }
+
+    /// Read/write chunk size for streamed split/combine.
+    static let chunkSize = 4 << 20
+
+    /// Throws "… already exists" when anything (even a dangling symlink) has this name.
+    static func ensureAbsent(_ path: String) throws {
+        var st = stat()
+        if lstat(path, &st) == 0 {
+            let name = (path as NSString).lastPathComponent
+            throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteFileExistsError,
+                          userInfo: [NSLocalizedDescriptionKey: "\(name) already exists",
+                                     NSFilePathErrorKey: path])
+        }
+    }
+
+    /// Creates an empty hidden temporary file in `directory` (same volume as the final output,
+    /// so the final move is a rename) and opens it for writing.
+    static func createTemporaryFile(in directory: String) throws -> (path: String, handle: FileHandle) {
+        let temp = (directory as NSString).appendingPathComponent(".czc-\(UUID().uuidString).tmp")
+        guard FileManager.default.createFile(atPath: temp, contents: nil),
+              let handle = FileHandle(forWritingAtPath: temp) else {
+            try? FileManager.default.removeItem(atPath: temp)
+            throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteUnknownError,
+                          userInfo: [NSLocalizedDescriptionKey: "Cannot create a file in \(directory)",
+                                     NSFilePathErrorKey: directory])
+        }
+        return (temp, handle)
+    }
+
+    /// Moves a finished temporary file to its final name. Never replaces an existing file
+    /// (FileManager.moveItem refuses an existing destination); the caller removes the temp on error.
+    static func commit(_ temp: String, to finalPath: String) throws {
+        try ensureAbsent(finalPath)
+        try FileManager.default.moveItem(atPath: temp, toPath: finalPath)
+    }
+
+    /// Writes `data` to a temporary file next to `finalPath` and moves it into place; never
+    /// overwrites an existing file and leaves nothing behind on failure.
+    static func write(_ data: Data, to finalPath: String) throws {
+        try ensureAbsent(finalPath)
+        let directory = (finalPath as NSString).deletingLastPathComponent
+        let (temp, handle) = try createTemporaryFile(in: directory)
+        do {
+            do { try handle.write(contentsOf: data) } catch { try? handle.close(); throw error }
+            try handle.close()
+            try commit(temp, to: finalPath)
+        } catch {
+            try? FileManager.default.removeItem(atPath: temp)
+            throw error
+        }
     }
 }
