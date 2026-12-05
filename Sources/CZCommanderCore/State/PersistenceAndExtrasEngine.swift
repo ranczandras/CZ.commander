@@ -129,6 +129,49 @@ public struct CommanderSavedConfiguration: Codable, Sendable {
         self.commandHistory = commandHistory
         self.activeSide = activeSide
     }
+
+    /// Lenient: a missing key, an unknown value (a theme or setting from another version) or one
+    /// broken element only falls back for that part. A strict decode failing as a whole made the
+    /// app start with defaults, and the next autosave overwrote all saved settings, hotlist and
+    /// bookmarks.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = CommanderSavedConfiguration()
+        func value<T: Decodable>(_ key: CodingKeys, _ fallback: T) -> T {
+            (try? c.decodeIfPresent(T.self, forKey: key)) ?? fallback
+        }
+        func list<T: Decodable>(_ key: CodingKeys, _ fallback: [T]) -> [T] {
+            guard let items = try? c.decodeIfPresent([LenientConfigElement<T>].self, forKey: key) else { return fallback }
+            return items.compactMap(\.value)
+        }
+        self.themeID = value(.themeID, d.themeID)
+        self.sizeDisplayFormat = value(.sizeDisplayFormat, d.sizeDisplayFormat)
+        self.fontSize = value(.fontSize, d.fontSize)
+        self.isHorizontalSplit = value(.isHorizontalSplit, d.isHorizontalSplit)
+        self.showHiddenFiles = value(.showHiddenFiles, d.showHiddenFiles)
+        self.showButtonBar = value(.showButtonBar, d.showButtonBar)
+        self.showDriveBar = value(.showDriveBar, d.showDriveBar)
+        self.showCommandLine = value(.showCommandLine, d.showCommandLine)
+        self.showFunctionKeyBar = value(.showFunctionKeyBar, d.showFunctionKeyBar)
+        self.leftTabs = list(.leftTabs, d.leftTabs)
+        self.leftActiveTabIndex = value(.leftActiveTabIndex, d.leftActiveTabIndex)
+        self.rightTabs = list(.rightTabs, d.rightTabs)
+        self.rightActiveTabIndex = value(.rightActiveTabIndex, d.rightActiveTabIndex)
+        self.hotlist = list(.hotlist, d.hotlist)
+        self.remoteProfiles = list(.remoteProfiles, d.remoteProfiles)
+        self.buttonBarItems = list(.buttonBarItems, d.buttonBarItems)
+        self.multiRenamePresets = list(.multiRenamePresets, d.multiRenamePresets)
+        self.commandHistory = list(.commandHistory, d.commandHistory)
+        self.activeSide = value(.activeSide, d.activeSide)
+    }
+}
+
+/// One array element of the saved configuration; nil when that element cannot be decoded.
+private struct LenientConfigElement<T: Decodable>: Decodable {
+    let value: T?
+    init(from decoder: Decoder) throws {
+        value = try? T(from: decoder)
+    }
 }
 
 public enum PersistenceManager {
@@ -164,7 +207,15 @@ public enum PersistenceManager {
         let fallback = path == nil ? legacyConfigFilePath : nil
         guard let data = (try? Data(contentsOf: URL(fileURLWithPath: target)))
                 ?? fallback.flatMap({ try? Data(contentsOf: URL(fileURLWithPath: $0)) }) else { return nil }
-        return try? JSONDecoder().decode(CommanderSavedConfiguration.self, from: data)
+        guard let config = try? JSONDecoder().decode(CommanderSavedConfiguration.self, from: data) else {
+            // Unreadable (damaged) file: keep a copy, the next autosave writes defaults over it.
+            let backup = target + ".unreadable"
+            if FileManager.default.fileExists(atPath: target), !FileManager.default.fileExists(atPath: backup) {
+                try? FileManager.default.copyItem(atPath: target, toPath: backup)
+            }
+            return nil
+        }
+        return config
     }
 }
 

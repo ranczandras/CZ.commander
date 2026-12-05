@@ -83,7 +83,10 @@ public enum RemoteConnectionEngine {
     }
 
     private static func listSFTP(profile: RemoteConnectionProfile, remotePath: String) throws -> [FileItem] {
-        var sshArgs: [String] = ["-p", "\(profile.port)", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
+        // The listing runs on the main thread: a server that stops answering after the connect
+        // must not hang the app (ServerAlive drops it after ~30 s).
+        var sshArgs: [String] = ["-p", "\(profile.port)", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+                                 "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3"]
         if profile.useSSHKeyFile && !profile.passwordOrKeyPath.isEmpty {
             sshArgs.append(contentsOf: ["-i", profile.passwordOrKeyPath])
         }
@@ -106,8 +109,13 @@ public enum RemoteConnectionEngine {
         default: scheme = "ftp"
         }
         let cleanPath = remotePath.hasPrefix("/") ? remotePath : "/\(remotePath)"
-        let urlStr = "\(scheme)://\(profile.host):\(profile.port)\(cleanPath.hasSuffix("/") ? cleanPath : cleanPath + "/")"
-        var args = ["-s", "-S", "--connect-timeout", "5"]
+        // Folder names with spaces, "#", "?" or "[" must be percent-encoded in the URL (and
+        // curl's globbing is off), or the wrong folder / no folder is listed.
+        let urlPath = cleanPath.hasSuffix("/") ? cleanPath : cleanPath + "/"
+        let encodedPath = urlPath.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? urlPath
+        let urlStr = "\(scheme)://\(profile.host):\(profile.port)\(encodedPath)"
+        // Runs on the main thread: never wait forever for a stalled server.
+        var args = ["-s", "-S", "-g", "--connect-timeout", "5", "--max-time", "60"]
         if !profile.username.isEmpty {
             args.append(contentsOf: ["-u", "\(profile.username):\(profile.passwordOrKeyPath)"])
         }

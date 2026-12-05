@@ -661,6 +661,13 @@ final class DropboxRedirectReceiver: @unchecked Sendable {
             throw DropboxError("Port \(DropboxConfig.redirectPort) is busy; close other sign-in windows and try again.")
         }
         l.newConnectionHandler = { [weak self] conn in self?.handle(conn) }
+        // A busy port (another sign-in still waiting, or another tool on 53682) is not thrown by
+        // the initializer: the listener fails later. Without this the sign-in waited 5 minutes.
+        l.stateUpdateHandler = { [weak self] state in
+            if case .failed = state {
+                self?.finish(.failure(DropboxError("Port \(DropboxConfig.redirectPort) is busy; close other sign-in windows and try again.")))
+            }
+        }
         l.start(queue: .global(qos: .userInitiated))
         listener = l
     }

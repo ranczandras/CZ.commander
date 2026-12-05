@@ -410,13 +410,25 @@ public enum DropboxTransfer {
             req.setValue("Bearer " + (try await client.validAccessToken()), forHTTPHeaderField: "Authorization")
             req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
             req.setValue(asciiJSON(arg), forHTTPHeaderField: "Dropbox-API-Arg")
-            let (data, resp) = try await client.session.upload(for: req, from: body)
-            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let result: (Data, URLResponse)
+            do {
+                result = try await client.session.upload(for: req, from: body)
+            } catch let e as URLError where e.code != .cancelled && attempt < 4 {
+                // A dropped connection (Wi-Fi change, timeout) is retried like a 5xx answer
+                // instead of failing the whole upload.
+                try await Task.sleep(nanoseconds: UInt64(1 << attempt) * 1_000_000_000)
+                continue
+            }
+            let (data, resp) = result
+            let http = resp as? HTTPURLResponse
+            let status = http?.statusCode ?? 0
             if status == 200 {
                 return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
             }
             if (status == 429 || status >= 500), attempt < 4 {
-                try await Task.sleep(nanoseconds: UInt64(1 << attempt) * 1_000_000_000)
+                // Dropbox says how long to wait on rate limits (too_many_write_operations).
+                let wait = Double(http?.value(forHTTPHeaderField: "Retry-After") ?? "") ?? Double(1 << attempt)
+                try await Task.sleep(nanoseconds: UInt64(min(max(wait, 1), 30) * 1_000_000_000))
                 continue
             }
             throw DropboxClient.error(from: data, status: status)
@@ -461,7 +473,7 @@ public enum DropboxTransfer {
               let json = String(data: data, encoding: .utf8) else { return "{}" }
         var out = ""
         for unit in json.utf16 {
-            if unit < 0x80 {
+            if unit < 0x7F {
                 out.append(Character(UnicodeScalar(unit)!))
             } else {
                 out += String(format: "\\u%04x", unit)

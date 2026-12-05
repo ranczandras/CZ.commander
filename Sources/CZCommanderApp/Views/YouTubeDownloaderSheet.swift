@@ -189,8 +189,9 @@ final class YouTubeDownloadManager: ObservableObject {
     }
 
     private func run(_ id: UUID) async {
-        // 1. Tools
-        var chain = YouTubeToolchain.locate()
+        // 1. Tools (located off the main thread: it runs `ffmpeg -version` / `node --version`
+        // and waits for them).
+        var chain = await Task.detached(priority: .utility) { YouTubeToolchain.locate() }.value
         toolchain = chain
         if !chain.isComplete {
             update(id) { $0.state = .preparing("Installing " + chain.missing.joined(separator: ", ") + " (one time)…") }
@@ -209,7 +210,7 @@ final class YouTubeDownloadManager: ObservableObject {
                 finish(id)
                 return
             }
-            chain = YouTubeToolchain.locate()
+            chain = await Task.detached(priority: .utility) { YouTubeToolchain.locate() }.value
             toolchain = chain
             guard chain.isComplete else {
                 update(id) { $0.state = .failed("Missing tools: " + chain.missing.joined(separator: ", ")) }
