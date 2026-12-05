@@ -97,7 +97,8 @@ public enum MultiRenameEngine {
         for (index, item) in validItems.enumerated() {
             let newName = computeNewName(for: item, index: index, config: config)
             proposedList.append((item, newName))
-            counts[newName.lowercased(), default: 0] += 1
+            // Keyed like the check below (trimmed): "a " and "a" end up as the same name.
+            counts[newName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), default: 0] += 1
         }
 
         let inputPaths = Set(validItems.map { ($0.fullPath as NSString).standardizingPath.lowercased() })
@@ -267,8 +268,9 @@ public enum MultiRenameEngine {
         if token == "hms" { return "\(hour2)\(min2)\(sec2)" }
 
         if token == "C" {
-            let val = config.counterStart + index * config.counterStep
-            return String(format: "%0\(config.counterDigits)d", val)
+            // Wrapping arithmetic and %ld: a huge start / step must not trap or be cut to 32 bits.
+            let val = config.counterStart &+ index &* config.counterStep
+            return String(format: "%0\(config.counterDigits)ld", val)
         }
 
         // Inline counter: [C10+5:3] or [C1:4]
@@ -290,8 +292,8 @@ public enum MultiRenameEngine {
             if partsPlus.count == 2, let st = Int(partsPlus[1]) {
                 step = st
             }
-            let val = start + index * step
-            return String(format: "%0\(digits)d", val)
+            let val = start &+ index &* step
+            return String(format: "%0\(digits)ld", val)
         }
 
         // Substring slicing on [N...] or [E...]
@@ -519,17 +521,33 @@ public enum MultiRenameEngine {
         let undoID = UUID().uuidString
         var tempSteps: [(tempPath: String, originalPath: String)] = []
 
-        for (idx, pair) in batch.operations.enumerated().reversed() {
-            let (originalPath, currentPath) = pair
-            guard fm.fileExists(atPath: currentPath) else { continue }
-            let dir = (currentPath as NSString).deletingLastPathComponent
-            let tempPath = (dir as NSString).appendingPathComponent(".tc_mundo_\(undoID)_\(idx)")
-            try fm.moveItem(atPath: currentPath, toPath: tempPath)
-            tempSteps.append((tempPath, originalPath))
-        }
+        var tempSources: [String] = []
+        var restored = 0
+        do {
+            for (idx, pair) in batch.operations.enumerated().reversed() {
+                let (originalPath, currentPath) = pair
+                guard fm.fileExists(atPath: currentPath) else { continue }
+                let dir = (currentPath as NSString).deletingLastPathComponent
+                let tempPath = (dir as NSString).appendingPathComponent(".tc_mundo_\(undoID)_\(idx)")
+                try fm.moveItem(atPath: currentPath, toPath: tempPath)
+                tempSteps.append((tempPath, originalPath))
+                tempSources.append(currentPath)
+            }
 
-        for step in tempSteps {
-            try fm.moveItem(atPath: step.tempPath, toPath: step.originalPath)
+            for step in tempSteps {
+                try fm.moveItem(atPath: step.tempPath, toPath: step.originalPath)
+                restored += 1
+            }
+        } catch {
+            // Roll back like executeRename: a failure halfway (an original name taken meanwhile)
+            // must not leave files under hidden temporary names.
+            for step in tempSteps.prefix(restored) {
+                try? fm.moveItem(atPath: step.originalPath, toPath: step.tempPath)
+            }
+            for (i, step) in tempSteps.enumerated().reversed() {
+                try? fm.moveItem(atPath: step.tempPath, toPath: tempSources[i])
+            }
+            throw error
         }
     }
 }

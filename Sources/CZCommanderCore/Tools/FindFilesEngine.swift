@@ -303,7 +303,9 @@ public enum FindFilesEngine {
         }
 
         if query.sizeComparator != .any && !item.isDirectory {
-            let threshold = query.sizeValue * query.sizeUnit.rawValue
+            // A huge value typed in the field must not trap on overflow.
+            let product = query.sizeValue.multipliedReportingOverflow(by: query.sizeUnit.rawValue)
+            let threshold = product.overflow ? (query.sizeValue < 0 ? Int64.min : Int64.max) : product.partialValue
             switch query.sizeComparator {
             case .any: break
             case .greaterThan:
@@ -327,22 +329,81 @@ public enum FindFilesEngine {
         return true
     }
 
+    /// Big files are searched in blocks (with an overlap so a match across a block border is
+    /// still found) instead of being read and decoded whole into memory.
+    private static let textSearchBlockSize = 8 * 1024 * 1024
+
     private static func fileContainsText(atPath path: String, query: FindFilesQuery) -> Bool {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: [.mappedIfSafe]) else {
-            return false
-        }
+        // Only regular files (links followed, as before): opening a FIFO or a device would block
+        // the search forever.
+        var st = stat()
+        guard stat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return false }
+        guard let handle = FileHandle(forReadingAtPath: path) else { return false }
+        defer { try? handle.close() }
 
+        var hexBytes: [UInt8] = []
         if query.textHexMode {
-            let hexBytes = parseHexBytes(query.findText)
+            hexBytes = parseHexBytes(query.findText)
             guard !hexBytes.isEmpty else { return false }
-            return data.range(of: Data(hexBytes)) != nil
         }
+        let overlap = query.textHexMode
+            ? hexBytes.count - 1
+            : max(65_536, query.findText.utf8.count * 4 + 8)
 
-        let content = String(data: data, encoding: .utf8)
-            ?? String(data: data, encoding: .isoLatin1)
-            ?? ""
-        guard !content.isEmpty else { return false }
+        var carry = Data()
+        var isFirstBlock = true
+        while true {
+            let block: Data
+            do {
+                guard let read = try handle.read(upToCount: textSearchBlockSize), !read.isEmpty else { break }
+                block = read
+            } catch {
+                return false
+            }
+            var window = carry
+            window.append(block)
+            let isWholeFile = isFirstBlock && block.count < textSearchBlockSize
+            isFirstBlock = false
 
+            if query.textHexMode {
+                if window.range(of: Data(hexBytes)) != nil { return true }
+            } else {
+                let content = decodeText(window, isWholeFile: isWholeFile)
+                if !content.isEmpty && textMatches(content, query: query) { return true }
+            }
+            if isWholeFile { break }
+            carry = overlap > 0 ? Data(window.suffix(overlap)) : Data()
+        }
+        return false
+    }
+
+    /// UTF-8 if it decodes as such, otherwise Latin-1. A block of a big file can cut a UTF-8
+    /// character at either end, so a few edge bytes are dropped before giving up on UTF-8.
+    private static func decodeText(_ data: Data, isWholeFile: Bool) -> String {
+        if let s = String(data: data, encoding: .utf8) { return s }
+        if !isWholeFile && data.count > 8 {
+            // One retry without the cut characters: continuation bytes (10xxxxxx) at the start,
+            // and an incomplete sequence at the end.
+            let bytes = [UInt8](data.prefix(4)), last = [UInt8](data.suffix(4))
+            var head = 0
+            while head < 3 && (bytes[head] & 0xC0) == 0x80 { head += 1 }
+            var tail = 0
+            for back in 1...4 {
+                let b = last[4 - back]
+                if (b & 0xC0) == 0x80 { continue }          // continuation: keep looking for the lead byte
+                let needed = b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : b >= 0xC0 ? 2 : 1
+                if needed > back { tail = back }            // the sequence does not fit: drop it
+                break
+            }
+            if head > 0 || tail > 0 {
+                let range = (data.startIndex + head)..<(data.endIndex - tail)
+                if let s = String(data: data.subdata(in: range), encoding: .utf8) { return s }
+            }
+        }
+        return String(data: data, encoding: .isoLatin1) ?? ""
+    }
+
+    private static func textMatches(_ content: String, query: FindFilesQuery) -> Bool {
         if query.textUseRegex {
             var opts: NSRegularExpression.Options = []
             if !query.textCaseSensitive { opts.insert(.caseInsensitive) }

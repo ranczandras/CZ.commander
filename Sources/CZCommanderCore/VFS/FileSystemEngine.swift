@@ -461,8 +461,13 @@ public enum FileSystemEngine {
     }
 
     public static func uniqueFilePath(for path: String) -> String {
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: path) { return path }
+        // lstat, not fileExists: a dangling symlink is an existing name (fileExists follows it
+        // and says "free", and writing there would go through the link or fail).
+        func exists(_ p: String) -> Bool {
+            var st = stat()
+            return lstat(p, &st) == 0
+        }
+        if !exists(path) { return path }
         let dir = (path as NSString).deletingLastPathComponent
         let filename = (path as NSString).lastPathComponent
         let dotIdx = filename.lastIndex(of: ".")
@@ -474,7 +479,7 @@ public enum FileSystemEngine {
         while true {
             let candidateName = ext.isEmpty ? "\(stem) (\(counter))" : "\(stem) (\(counter)).\(ext)"
             let candidatePath = (dir as NSString).appendingPathComponent(candidateName)
-            if !fm.fileExists(atPath: candidatePath) {
+            if !exists(candidatePath) {
                 return candidatePath
             }
             counter += 1
@@ -560,7 +565,23 @@ public enum FileSystemEngine {
     private static func secureZeroOverwrite(atPath path: String) {
         var st = stat()
         guard lstat(path, &st) == 0 else { return }
-        if (st.st_mode & S_IFMT) == S_IFREG && st.st_size > 0 {
+        // A folder: wipe every regular file inside it (links are not followed), not only delete.
+        if (st.st_mode & S_IFMT) == S_IFDIR {
+            if let enumerator = FileManager.default.enumerator(atPath: path) {
+                while let rel = enumerator.nextObject() as? String {
+                    secureZeroOverwrite(atPath: (path as NSString).appendingPathComponent(rel))
+                }
+            }
+            return
+        }
+        // A file with other hard links: its data is still reachable under another name the
+        // user did not delete; zeroing it would destroy that file too.
+        if (st.st_mode & S_IFMT) == S_IFREG && st.st_size > 0 && st.st_nlink <= 1 {
+            if FileHandle(forWritingAtPath: path) == nil {
+                // Read-only or locked: make it writable (it is deleted right after).
+                lchflags(path, 0)
+                lchmod(path, 0o600)
+            }
             if let handle = FileHandle(forWritingAtPath: path) {
                 defer { try? handle.close() }
                 let chunkSize = 65_536
