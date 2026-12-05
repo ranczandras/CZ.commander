@@ -787,6 +787,11 @@ public final class CommanderKeyboardRouter {
         if let win = event.window, AuxWindow.isAuxWindow(win) {
             return false
         }
+        // Panel commands only for the main window: alerts (the quit question), open panels and
+        // other windows keep their keys (Return must not open the focused file behind an alert).
+        guard let win = event.window, win === MainWindowController.window else {
+            return false
+        }
 
         // 1. If a modal sheet is open: allow Esc to close it, otherwise let the sheet handle keys
         if vm.activeSheet != nil {
@@ -851,6 +856,11 @@ public final class CommanderKeyboardRouter {
             // Quick search: while the filter is open and the panel (not the text field) has the
             // keyboard, typed characters and Backspace edit the filter directly.
             let typingInField = (event.window?.firstResponder as? NSTextView) != nil
+            // Editing keys typed into the filter field edit the text: Backspace must not go to the
+            // parent folder, (Cmd+)Backspace / Forward Delete must not ask to delete files.
+            if typingInField && [51, 117, 123, 124].contains(event.keyCode) {
+                return false
+            }
             if panel.isQuickFilterVisible && !typingInField {
                 let mods = event.modifierFlags.intersection([.command, .control, .option])
                 if mods.isEmpty {

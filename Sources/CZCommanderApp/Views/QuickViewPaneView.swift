@@ -89,12 +89,7 @@ public struct QuickViewPaneView: View {
     }
 
     private func directoryQuickSummary(for item: FileItem) -> some View {
-        let subItems = (try? FileSystemEngine.listDirectory(at: item.fullPath, showHidden: true, includeParentEntry: false)) ?? []
-        let dirCount = subItems.filter { $0.isDirectory }.count
-        let fileCount = subItems.filter { !$0.isDirectory }.count
-        let directBytes = subItems.reduce(Int64(0)) { $0 + $1.size }
-
-        return VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
                 Image(systemName: "folder.fill")
                     .font(.system(size: 32))
@@ -109,15 +104,7 @@ public struct QuickViewPaneView: View {
                 }
             }
             Divider()
-            Text("Subdirectories: \(dirCount)")
-                .font(.system(size: 12, design: .monospaced))
-                .foregroundColor(palette.regularFileText.swiftUIColor)
-            Text("Direct files: \(fileCount)")
-                .font(.system(size: 12, design: .monospaced))
-                .foregroundColor(palette.regularFileText.swiftUIColor)
-            Text("Direct files size: \(FileItem.formatByteCount(directBytes, format: .dynamicKMGT))")
-                .font(.system(size: 12, design: .monospaced))
-                .foregroundColor(palette.regularFileText.swiftUIColor)
+            QuickDirectoryCountsView(path: item.fullPath, color: palette.regularFileText.swiftUIColor)
             Text("Permissions: \(item.permissionsString) (\(item.octalPermissionsString))")
                 .font(.system(size: 12, design: .monospaced))
                 .foregroundColor(palette.regularFileText.swiftUIColor)
@@ -161,6 +148,54 @@ public struct QuickViewPaneView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(8)
                     .textSelection(.enabled)
+            }
+        }
+    }
+}
+
+/// Counts of a folder's direct contents for Quick View. The folder is listed in the background:
+/// the pane is redrawn on every cursor move, and a large or network folder listed in the view body
+/// would freeze the app each time.
+private struct QuickDirectoryCountsView: View {
+    let path: String
+    let color: Color
+
+    private struct Counts: Sendable {
+        var dirs = 0
+        var files = 0
+        var bytes: Int64 = 0
+    }
+
+    @State private var counts: Counts?
+    @State private var countsPath: String?
+
+    var body: some View {
+        let shown = countsPath == path ? counts : nil
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Subdirectories: \(shown.map { String($0.dirs) } ?? "…")")
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundColor(color)
+            Text("Direct files: \(shown.map { String($0.files) } ?? "…")")
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundColor(color)
+            Text("Direct files size: \(shown.map { FileItem.formatByteCount($0.bytes, format: .dynamicKMGT) } ?? "…")")
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundColor(color)
+        }
+        .task(id: path) {
+            let target = path
+            let result = await Task.detached(priority: .userInitiated) { () -> Counts in
+                let subItems = (try? FileSystemEngine.listDirectory(at: target, showHidden: true, includeParentEntry: false)) ?? []
+                var c = Counts()
+                for sub in subItems {
+                    if sub.isDirectory { c.dirs += 1 } else { c.files += 1 }
+                    c.bytes += sub.size
+                }
+                return c
+            }.value
+            if !Task.isCancelled {
+                counts = result
+                countsPath = target
             }
         }
     }

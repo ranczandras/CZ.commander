@@ -47,6 +47,8 @@ struct TransferTotalsLine: View {
 
 /// A transfer waiting for OK (drag & drop, Dropbox F5 / F6).
 struct PendingTransfer {
+    /// Tells queued transfers apart: the confirmation view gets a fresh identity per transfer.
+    let id = UUID()
     let title: String
     let icon: String
     let from: String

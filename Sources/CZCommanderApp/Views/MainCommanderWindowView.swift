@@ -82,10 +82,20 @@ public struct MainCommanderWindowView: View {
                 SquareModalHost(onCancel: { CommanderDialog.close(viewModel) }) {
                     sheetContent(for: sheet)
                 }
-                .id(sheet.id)
+                .id(sheetIdentity(sheet))
             }
         }
         .squareControls()
+    }
+
+    /// The next queued transfer confirmation is shown right after OK on the previous one: SwiftUI
+    /// can merge "closed" and "shown again" into one update and keep the old view, with its
+    /// "decided" state, so Esc / Cancel on the next one would leave it queued forever.
+    private func sheetIdentity(_ sheet: ActiveCommanderSheet) -> String {
+        if case .transferConfirm = sheet, let pending = FileOperationManager.shared.pendingTransfer {
+            return sheet.id + "-" + pending.id.uuidString
+        }
+        return sheet.id
     }
 
     @ViewBuilder

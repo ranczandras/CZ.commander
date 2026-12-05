@@ -51,6 +51,7 @@ public struct FilePanelView: View {
         .onDrop(of: [.fileURL, UTType(importedAs: "com.czcommander.dropbox-item")], isTargeted: nil) { providers in
             // Collect everything dropped (local files and Dropbox items from the other panel),
             // then copy it as one job with the progress dialog.
+            guard panelAcceptsFileDrops(panel) else { return false }
             let group = DispatchGroup()
             let lock = NSLock()
             var paths: [String] = []

@@ -121,6 +121,7 @@ public struct NativeFileTableView: NSViewRepresentable {
                        proposedDropOperation dropOperation: NSTableView.DropOperation) -> NSDragOperation {
             // Never onto the list the drag started from.
             if let source = info.draggingSource as? NSTableView, source === tableView { return [] }
+            guard panelAcceptsFileDrops(panel) else { return [] }
             let pb = info.draggingPasteboard
             let hasDropbox = pb.availableType(from: [dropboxItemPasteboardType]) != nil
             let hasFiles = pb.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
@@ -131,6 +132,7 @@ public struct NativeFileTableView: NSViewRepresentable {
 
         public func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int,
                        dropOperation: NSTableView.DropOperation) -> Bool {
+            guard panelAcceptsFileDrops(panel) else { return false }
             let pb = info.draggingPasteboard
             var dropboxPaths: [String] = []
             for item in pb.pasteboardItems ?? [] {
@@ -158,7 +160,8 @@ public struct NativeFileTableView: NSViewRepresentable {
         /// that row. Local files go as file URLs, Dropbox items as file promises; "..", archive
         /// entries and Dropbox's virtual rows are not draggable.
         func dragPayloads(forRow row: Int) -> [FileDragPayload] {
-            let items = panel.displayedItems
+            // The rows the table shows (the panel's list can already be newer than the table).
+            let items = cachedItems
             guard items.indices.contains(row) else { return [] }
             let pressed = items[row]
             func draggable(_ i: FileItem) -> Bool {
@@ -189,6 +192,7 @@ public struct NativeFileTableView: NSViewRepresentable {
         private var lastFontSize: Double = 12.5
         private var lastSizeFormat: FileSizeDisplayFormat = .dynamicKMG
         private var lastScrollSerial = -1
+        private var lastViewMode: PanelViewMode?
         var cursorSubscription: AnyCancellable?
 
         init(viewModel: CommanderViewModel, panel: PanelController) {
@@ -210,10 +214,12 @@ public struct NativeFileTableView: NSViewRepresentable {
             let newCursor = panel.cursorIndex
             let newSelected = panel.selectedItemIDs
             let themeChanged = (lastThemeID != viewModel.themeID) || (lastFontSize != viewModel.fontSize) || (lastSizeFormat != viewModel.sizeDisplayFormat)
-            let itemsChanged = !areItemArraysMatching(cachedItems, newItems)
+            // The view mode changes what the name / ext columns show (relative paths, comments).
+            let itemsChanged = !areItemArraysMatching(cachedItems, newItems) || lastViewMode != panel.activeTab.viewMode
 
             if itemsChanged || themeChanged {
                 cachedItems = newItems
+                lastViewMode = panel.activeTab.viewMode
                 lastCursorIndex = newCursor
                 lastSelectedIDs = newSelected
                 lastIsActive = isActive
@@ -287,6 +293,10 @@ public struct NativeFileTableView: NSViewRepresentable {
             for i in 0..<a.count {
                 if a[i].id != b[i].id
                     || a[i].name != b[i].name
+                    || a[i].size != b[i].size
+                    || a[i].modificationDate != b[i].modificationDate
+                    || a[i].isDirectory != b[i].isDirectory
+                    || a[i].relativeDisplayPath != b[i].relativeDisplayPath
                     || a[i].calculatedDirectorySize != b[i].calculatedDirectorySize
                     || a[i].isCalculatingSize != b[i].isCalculatingSize
                     || a[i].descriptionComment != b[i].descriptionComment {
@@ -304,6 +314,15 @@ public struct NativeFileTableView: NSViewRepresentable {
 
             guard row >= 0 && row < cachedItems.count else { return }
             let item = cachedItems[row]
+            // The panel's list can already be newer than the rows shown (reload not synced yet):
+            // put the cursor on the clicked item, not on whatever now sits at that index.
+            let shown = panel.displayedItems
+            if !(shown.indices.contains(row) && shown[row].id == item.id) {
+                if let idx = shown.firstIndex(where: { $0.id == item.id }) {
+                    panel.setCursor(to: idx, scrollIntoView: false)
+                }
+                return
+            }
 
             // Immediate 0.0ms visual row update before SwiftUI cycle
             let oldCursor = panel.cursorIndex
@@ -522,6 +541,8 @@ public struct NativeFileTableView: NSViewRepresentable {
         func buildContextMenu(forRow row: Int) -> NSMenu? {
             guard row >= 0 && row < cachedItems.count else { return nil }
             handleRowPress(row: row, clickCount: 1, isRightClick: true)
+            // The menu's commands act on the cursor: it must be on the row the menu is for.
+            guard panel.focusedItem?.id == cachedItems[row].id else { return nil }
             menuTarget.viewModel = viewModel
             menuTarget.panel = panel
             return menuTarget.menu(for: cachedItems[row])
@@ -625,6 +646,17 @@ public struct NativeFileTableView: NSViewRepresentable {
             renameTimer?.invalidate()
             renameTimer = nil
         }
+    }
+}
+
+/// Drops are copied into the panel's `currentPath`. On FTP / SFTP, archive and search-result
+/// panels that is not the folder shown (it is the local folder the panel came from), so those
+/// panels take no drops.
+@MainActor
+func panelAcceptsFileDrops(_ panel: PanelController) -> Bool {
+    switch panel.activeTab.vfsMode {
+    case .localDirectory, .dropbox: return true
+    case .archive, .searchResults, .remote: return false
     }
 }
 
