@@ -103,10 +103,12 @@ final class YouTubeDownloadManager: ObservableObject {
         kind = saved.flatMap(YouTubeMediaKind.init(rawValue:)) ?? .video
         login = UserDefaults.standard.string(forKey: "YouTubeDownloaderLogin").flatMap(YouTubeLoginBrowser.init(rawValue:)) ?? .none
         refreshToolchain()
-        // yt-dlp would keep running as an orphan after the app quits.
+        // yt-dlp (and its ffmpeg child) would keep running as orphans after the app quits.
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated {
-                YouTubeDownloadManager.shared.process?.terminate()
+                if let p = YouTubeDownloadManager.shared.process {
+                    YouTubeProcess.terminateTree(p)
+                }
             }
         }
     }
@@ -136,8 +138,11 @@ final class YouTubeDownloadManager: ObservableObject {
         guard let i = jobs.firstIndex(where: { $0.id == id }) else { return }
         if runningJobID == id, let p = process {
             jobs[i].state = .cancelled
+            // Stop a running ffmpeg merge/convert too: signalling only yt-dlp orphans it.
+            // Children are looked up while yt-dlp is still alive (afterwards they are re-parented).
+            YouTubeProcess.terminateDescendants(of: p)
             p.interrupt()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { if p.isRunning { p.terminate() } }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { YouTubeProcess.terminateTree(p) }
         } else if jobs[i].isActive {
             jobs[i].state = .cancelled
         }

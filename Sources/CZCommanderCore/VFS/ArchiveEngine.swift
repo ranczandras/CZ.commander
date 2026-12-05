@@ -695,7 +695,8 @@ public enum ArchiveEngine {
     public static func runCommand(
         executable: String,
         arguments: [String],
-        currentDirectory: String? = nil
+        currentDirectory: String? = nil,
+        standardInput: Data? = nil
     ) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
@@ -705,7 +706,16 @@ public enum ArchiveEngine {
         }
 
         process.environment = toolEnvironment
-        process.standardInput = FileHandle.nullDevice
+        // Secrets (e.g. curl `--config -` credentials) are fed through stdin so they never
+        // appear in the argument list visible to other users via `ps`.
+        var inPipe: Pipe?
+        if standardInput != nil {
+            let pipe = Pipe()
+            process.standardInput = pipe
+            inPipe = pipe
+        } else {
+            process.standardInput = FileHandle.nullDevice
+        }
 
         let outPipe = Pipe()
         let errPipe = Pipe()
@@ -713,6 +723,19 @@ public enum ArchiveEngine {
         process.standardError = errPipe
 
         try process.run()
+        if let inPipe, let input = standardInput {
+            let writer = inPipe.fileHandleForWriting
+            #if canImport(Darwin)
+            // A child that exits without reading stdin must not kill us with SIGPIPE.
+            _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
+            #endif
+            // Written on its own thread so a large input cannot deadlock against the
+            // stdout/stderr draining below.
+            DispatchQueue.global(qos: .utility).async {
+                try? writer.write(contentsOf: input)
+                try? writer.close()
+            }
+        }
         // Both pipes are drained at once: a tool that fills stderr while we wait for stdout's
         // end would otherwise block forever.
         var errData = Data()

@@ -1614,19 +1614,30 @@ public final class CommanderViewModel: ObservableObject {
         activeSheet = .copyDialog(sources: items, destinationDir: inactivePanel.currentPath, isMove: true)
     }
 
-    public func commitInlineRename() {
-        guard let id = activePanel.inlineRenameItemID,
-              let item = activePanel.displayedItems.first(where: { $0.id == id }) else {
-            activePanel.inlineRenameItemID = nil
+    /// Commits the inline rename of the panel that owns it (normally the active one, but a
+    /// rename started on the other panel must not be dropped or applied to the wrong panel).
+    public func commitInlineRename(in owner: PanelController? = nil) {
+        let renamePanel: PanelController
+        if let owner {
+            renamePanel = owner
+        } else if activePanel.inlineRenameItemID == nil, inactivePanel.inlineRenameItemID != nil {
+            renamePanel = inactivePanel
+        } else {
+            renamePanel = activePanel
+        }
+        let otherPanel = renamePanel === leftPanel ? rightPanel : leftPanel
+        guard let id = renamePanel.inlineRenameItemID,
+              let item = renamePanel.displayedItems.first(where: { $0.id == id }) else {
+            renamePanel.inlineRenameItemID = nil
             return
         }
-        let newName = activePanel.inlineRenameText.trimmingCharacters(in: .whitespacesAndNewlines)
-        activePanel.inlineRenameItemID = nil
+        let newName = renamePanel.inlineRenameText.trimmingCharacters(in: .whitespacesAndNewlines)
+        renamePanel.inlineRenameItemID = nil
         guard !newName.isEmpty && newName != item.name else { return }
-        if refuseOnRemotePanel([activePanel]) { return }
+        if refuseOnRemotePanel([renamePanel]) { return }
 
-        if let from = DropboxLocation(fullPath: item.fullPath), let folder = activePanel.dropboxLocation {
-            let panel = activePanel
+        if let from = DropboxLocation(fullPath: item.fullPath), let folder = renamePanel.dropboxLocation {
+            let panel = renamePanel
             Task { @MainActor in
                 do {
                     try await DropboxClient.shared.move(from, to: folder.appending(newName))
@@ -1643,8 +1654,8 @@ public final class CommanderViewModel: ObservableObject {
         let newFullPath = (dir as NSString).appendingPathComponent(newName)
         do {
             try FileManager.default.moveItem(atPath: item.fullPath, toPath: newFullPath)
-            activePanel.reload(selectingItemNamed: newName)
-            inactivePanel.reload()
+            renamePanel.reload(selectingItemNamed: newName)
+            otherPanel.reload()
         } catch {
             statusBannerMessage = error.localizedDescription
         }

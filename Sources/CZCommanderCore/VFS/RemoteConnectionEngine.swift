@@ -100,6 +100,31 @@ public enum RemoteConnectionEngine {
         return parseUnixLsOutput(output, remoteBasePath: remotePath, connectionID: profile.id)
     }
 
+    /// Escapes a value for a double-quoted curl config-file string.
+    static func curlConfigQuoted(_ value: String) -> String {
+        var out = "\""
+        for ch in value {
+            switch ch {
+            case "\\": out += "\\\\"
+            case "\"": out += "\\\""
+            case "\n": out += "\\n"
+            case "\r": out += "\\r"
+            case "\t": out += "\\t"
+            default: out.append(ch)
+            }
+        }
+        return out + "\""
+    }
+
+    /// curl config (read via `--config -`) carrying the credentials, so the password is not
+    /// passed on the command line where any local user could read it with `ps`.
+    /// Returns nil when no username is set (no `--config -` argument is added then).
+    static func curlCredentialConfig(for profile: RemoteConnectionProfile) -> Data? {
+        guard !profile.username.isEmpty else { return nil }
+        let line = "user = " + curlConfigQuoted("\(profile.username):\(profile.passwordOrKeyPath)") + "\n"
+        return Data(line.utf8)
+    }
+
     private static func listViaCurl(profile: RemoteConnectionProfile, remotePath: String) throws -> [FileItem] {
         let scheme: String
         switch profile.protocolType {
@@ -117,10 +142,14 @@ public enum RemoteConnectionEngine {
         // Runs on the main thread: never wait forever for a stalled server.
         var args = ["-s", "-S", "-g", "--connect-timeout", "5", "--max-time", "60"]
         if !profile.username.isEmpty {
-            args.append(contentsOf: ["-u", "\(profile.username):\(profile.passwordOrKeyPath)"])
+            args.append(contentsOf: ["--config", "-"])
         }
         args.append(urlStr)
-        let output = try ArchiveEngine.runCommand(executable: "/usr/bin/curl", arguments: args)
+        let output = try ArchiveEngine.runCommand(
+            executable: "/usr/bin/curl",
+            arguments: args,
+            standardInput: curlCredentialConfig(for: profile)
+        )
         return parseUnixLsOutput(output, remoteBasePath: cleanPath, connectionID: profile.id)
     }
 
@@ -209,10 +238,14 @@ public enum RemoteConnectionEngine {
             let urlStr = "\(scheme)://\(profile.host):\(profile.port)\(remotePath)"
             var args = ["-s", "-S", "-o", targetLocal]
             if !profile.username.isEmpty {
-                args.append(contentsOf: ["-u", "\(profile.username):\(profile.passwordOrKeyPath)"])
+                args.append(contentsOf: ["--config", "-"])
             }
             args.append(urlStr)
-            _ = try ArchiveEngine.runCommand(executable: "/usr/bin/curl", arguments: args)
+            _ = try ArchiveEngine.runCommand(
+                executable: "/usr/bin/curl",
+                arguments: args,
+                standardInput: curlCredentialConfig(for: profile)
+            )
         }
     }
 
@@ -240,10 +273,14 @@ public enum RemoteConnectionEngine {
             let urlStr = "\(scheme)://\(profile.host):\(profile.port)\(targetRemote)"
             var args = ["-s", "-S", "-T", localPath]
             if !profile.username.isEmpty {
-                args.append(contentsOf: ["-u", "\(profile.username):\(profile.passwordOrKeyPath)"])
+                args.append(contentsOf: ["--config", "-"])
             }
             args.append(urlStr)
-            _ = try ArchiveEngine.runCommand(executable: "/usr/bin/curl", arguments: args)
+            _ = try ArchiveEngine.runCommand(
+                executable: "/usr/bin/curl",
+                arguments: args,
+                standardInput: curlCredentialConfig(for: profile)
+            )
         }
     }
 }

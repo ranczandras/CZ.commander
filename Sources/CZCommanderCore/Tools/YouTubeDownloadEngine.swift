@@ -608,6 +608,46 @@ public enum YouTubeProcess {
         return String(decoding: data, as: UTF8.self)
     }
 
+    /// All descendants of `pid` (children, grandchildren, ...), deepest first. yt-dlp runs
+    /// ffmpeg as a child for merging / converting; signalling only yt-dlp leaves it orphaned.
+    /// Must be called while `pid` is still alive: once it exits, its children are re-parented.
+    public static func descendantPIDs(of pid: Int32) -> [Int32] {
+        var result: [Int32] = []
+        var seen: Set<Int32> = [pid]
+        var frontier: [Int32] = [pid]
+        while !frontier.isEmpty {
+            var next: [Int32] = []
+            for parent in frontier {
+                // pgrep exits 1 (-> nil) when there are no children.
+                guard let out = capture("/usr/bin/pgrep", ["-P", String(parent)], timeout: 2) else { continue }
+                for token in out.split(whereSeparator: { $0.isWhitespace }) {
+                    if let child = Int32(token), child > 1, !seen.contains(child) {
+                        seen.insert(child)
+                        next.append(child)
+                    }
+                }
+            }
+            result.append(contentsOf: next)
+            frontier = next
+        }
+        return result.reversed()
+    }
+
+    /// Sends SIGTERM to every descendant of `process` (not to `process` itself).
+    public static func terminateDescendants(of process: Process) {
+        guard process.isRunning else { return }
+        for child in descendantPIDs(of: process.processIdentifier) {
+            kill(child, SIGTERM)
+        }
+    }
+
+    /// Terminates `process` together with its descendants (children first, then the parent).
+    public static func terminateTree(_ process: Process) {
+        guard process.isRunning else { return }
+        terminateDescendants(of: process)
+        process.terminate()
+    }
+
     /// Environment for yt-dlp: UTF-8 output and our tools first on PATH.
     public static func environment(toolchain: YouTubeToolchain) -> [String: String] {
         var env = ProcessInfo.processInfo.environment
