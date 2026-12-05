@@ -280,8 +280,9 @@ public struct InternalEditorSheetView: View {
     @State private var statusMessage: String = ""
     /// The file could not be read: saving would replace it with an empty or partial text.
     @State private var loadFailed = false
-    /// Set after the first successful save of a new file (later saves may replace it).
-    @State private var savedOnce = false
+    /// The file this editor loaded or last saved: only that one may be replaced without asking.
+    /// Any other existing path typed into the path field is refused (it would be overwritten).
+    @State private var ownedPath: String? = nil
     private func dismiss() { CommanderDialog.close(viewModel) }
 
 
@@ -289,6 +290,7 @@ public struct InternalEditorSheetView: View {
         self.viewModel = viewModel
         self._targetFilePath = State(initialValue: filePath)
         self.isNewFile = isNewFile
+        self._ownedPath = State(initialValue: isNewFile ? nil : filePath)
     }
 
     public var body: some View {
@@ -368,6 +370,13 @@ public struct InternalEditorSheetView: View {
         .frame(minWidth: 860, minHeight: 580)
         .onAppear {
             if !isNewFile, FileManager.default.fileExists(atPath: targetFilePath) {
+                // A huge file (log, disk image) would be read whole and freeze the text view.
+                let size = ((try? FileManager.default.attributesOfItem(atPath: targetFilePath))?[.size] as? NSNumber)?.int64Value ?? 0
+                if size > 32 * 1024 * 1024 {
+                    loadFailed = true
+                    statusMessage = "File too large for the internal editor (over 32 MB); saving is disabled."
+                    return
+                }
                 guard let data = try? Data(contentsOf: URL(fileURLWithPath: targetFilePath)) else {
                     loadFailed = true
                     statusMessage = "Cannot read this file; saving is disabled."
@@ -396,7 +405,7 @@ public struct InternalEditorSheetView: View {
             statusMessage = "Not saved: the file could not be read, saving would replace its content."
             return
         }
-        if isNewFile && !savedOnce && FileManager.default.fileExists(atPath: targetFilePath) {
+        if targetFilePath != ownedPath && FileManager.default.fileExists(atPath: targetFilePath) {
             statusMessage = "Not saved: \((targetFilePath as NSString).lastPathComponent) already exists. Choose another name."
             return
         }
@@ -406,7 +415,7 @@ public struct InternalEditorSheetView: View {
         }
         do {
             try data.write(to: URL(fileURLWithPath: targetFilePath), options: .atomic)
-            savedOnce = true
+            ownedPath = targetFilePath
             statusMessage = "Saved!"
             viewModel.leftPanel.reload()
             viewModel.rightPanel.reload()

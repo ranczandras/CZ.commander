@@ -17,6 +17,13 @@ public struct MultiRenameToolSheetView: View {
         self._currentItems = State(initialValue: items)
     }
 
+    /// `items` re-read from disk, with paths moved along `renamedFrom` (old path, new path).
+    private static func refreshed(_ items: [FileItem], renamedFrom pairs: [(String, String)]) -> [FileItem] {
+        var map: [String: String] = [:]
+        for (old, new) in pairs { map[old] = new }
+        return items.compactMap { FileSystemEngine.inspectFileItem(atPath: map[$0.fullPath] ?? $0.fullPath) }
+    }
+
     private var previewRows: [MultiRenamePreviewRow] {
         MultiRenameEngine.generatePreview(items: currentItems, config: config)
     }
@@ -175,6 +182,8 @@ public struct MultiRenameToolSheetView: View {
                     do {
                         try MultiRenameEngine.undoRename(batch: batch)
                         lastBatchRecord = nil
+                        // The list follows the files back to their old names.
+                        currentItems = Self.refreshed(currentItems, renamedFrom: batch.operations.map { ($0.1, $0.0) })
                         statusMessage = "Undo completed!"
                         viewModel.leftPanel.reload()
                         viewModel.rightPanel.reload()
@@ -197,7 +206,10 @@ public struct MultiRenameToolSheetView: View {
                         statusMessage = "Renamed \(batch.operations.count) file(s)!"
                         viewModel.leftPanel.reload()
                         viewModel.rightPanel.reload()
-                        currentItems = viewModel.activePanel.actionableItems
+                        // Keep the same files (now under their new names). The panel's selection is gone
+                        // after the rename, so its actionable items would be just the cursor file: a second
+                        // Start! would rename a file that was never in this batch.
+                        currentItems = Self.refreshed(currentItems, renamedFrom: batch.operations)
                     } catch {
                         statusMessage = error.localizedDescription
                     }
@@ -441,6 +453,9 @@ public struct SynchronizeDirectoriesSheetView: View {
     @State private var comparedKey: String = ""
     @State private var awaitingConfirmation = false
     @State private var isSyncing = false
+    /// A comparison runs in the background; Synchronize waits for it (the shown list is old).
+    @State private var isComparing = false
+    @State private var compareGeneration = 0
     private func dismiss() { CommanderDialog.close(viewModel) }
 
     private var currentKey: String {
@@ -565,10 +580,10 @@ public struct SynchronizeDirectoriesSheetView: View {
                     .keyboardShortcut(.cancelAction)
                 if isSyncing { ProgressView().controlSize(.small) }
                 Button(awaitingConfirmation ? "Confirm Synchronize" : "Synchronize...") {
+                    guard !isComparing else { return }
                     guard comparedKey == currentKey else {
                         awaitingConfirmation = false
-                        runCompare()
-                        statusBanner = "Folders or options changed: compared again. Check the list, then Synchronize."
+                        runCompare(banner: "Folders or options changed: compared again. Check the list, then Synchronize.")
                         return
                     }
                     // First press shows what will happen, the second one does it.
@@ -591,15 +606,14 @@ public struct SynchronizeDirectoriesSheetView: View {
                         let message = banner
                         await MainActor.run {
                             isSyncing = false
-                            runCompare()
-                            statusBanner = message
+                            runCompare(banner: message)
                             viewModel.leftPanel.reload()
                             viewModel.rightPanel.reload()
                         }
                     }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(isSyncing)
+                .disabled(isSyncing || isComparing)
             }
         }
         .padding(18)
@@ -609,15 +623,30 @@ public struct SynchronizeDirectoriesSheetView: View {
         }
     }
 
-    private func runCompare() {
-        entries = DirectorySyncEngine.compareDirectories(leftRoot: leftPath, rightRoot: rightPath, options: options)
-        comparedKey = currentKey
+    /// Compares in the background (big trees, "By content" hashing would freeze the window).
+    /// Only the newest comparison is applied; `banner` replaces the summary line when given.
+    private func runCompare(banner: String? = nil) {
+        let left = leftPath, right = rightPath, opts = options, key = currentKey
+        compareGeneration += 1
+        let generation = compareGeneration
+        isComparing = true
         awaitingConfirmation = false
-        let lr = entries.filter { $0.direction == .copyLeftToRight }.count
-        let rl = entries.filter { $0.direction == .copyRightToLeft }.count
-        let eq = entries.filter { $0.direction == .equal }.count
-        let del = entries.filter { $0.direction == .deleteRight }.count
-        statusBanner = "Total: \(entries.count) | [->] \(lr) | [==] \(eq) | [<-] \(rl)" + (del > 0 ? " | [X->] \(del)" : "")
+        statusBanner = "Comparing…"
+        Task.detached(priority: .userInitiated) {
+            let result = DirectorySyncEngine.compareDirectories(leftRoot: left, rightRoot: right, options: opts)
+            await MainActor.run {
+                guard generation == compareGeneration else { return }
+                entries = result
+                comparedKey = key
+                awaitingConfirmation = false
+                isComparing = false
+                let lr = result.filter { $0.direction == .copyLeftToRight }.count
+                let rl = result.filter { $0.direction == .copyRightToLeft }.count
+                let eq = result.filter { $0.direction == .equal }.count
+                let del = result.filter { $0.direction == .deleteRight }.count
+                statusBanner = banner ?? ("Total: \(result.count) | [->] \(lr) | [==] \(eq) | [<-] \(rl)" + (del > 0 ? " | [X->] \(del)" : ""))
+            }
+        }
     }
 
     private func cycleDirection(for entryID: String) {

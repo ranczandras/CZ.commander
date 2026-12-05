@@ -14,6 +14,8 @@ public struct CopyMoveSheetView: View {
     @State private var preservePermissions: Bool = true
     @State private var verifyAfterCopy: Bool = false
     @State private var errorMessage: String? = nil
+    /// Files are being added to the target archive (in the background).
+    @State private var isWorking = false
     private func dismiss() { CommanderDialog.close(viewModel) }
 
 
@@ -75,6 +77,12 @@ public struct CopyMoveSheetView: View {
 
             HStack {
                 Button("F2 Queue (Background)") {
+                    // Archive panels need the archive routes of Start: their paths are not plain folders
+                    // ("x.zip#/entry" sources do not exist; the target would be the archive's folder).
+                    if isArchivePanel(viewModel.activePanel) || isArchivePanel(viewModel.inactivePanel) {
+                        executeOperation()
+                        return
+                    }
                     let opts = FileOperationOptions(
                         targetMask: targetMask,
                         overwritePolicy: overwritePolicy,
@@ -90,6 +98,7 @@ public struct CopyMoveSheetView: View {
                     )
                     dismiss()
                 }
+                .disabled(isWorking)
 
                 Spacer()
 
@@ -98,57 +107,76 @@ public struct CopyMoveSheetView: View {
                 }
                 .keyboardShortcut(.cancelAction)
 
+                if isWorking { ProgressView().controlSize(.small) }
                 Button("Start (OK)") {
                     executeOperation()
                 }
                 .keyboardShortcut(.defaultAction)
+                .disabled(isWorking)
             }
         }
         .padding(20)
         .frame(width: 540)
     }
 
+    private func isArchivePanel(_ panel: PanelController) -> Bool {
+        if case .archive = panel.activeTab.vfsMode { return true }
+        return false
+    }
+
     private func executeOperation() {
-        do {
-            // Check if source is inside an archive (extract out of archive!)
-            if case .archive(let archivePath, _) = viewModel.activePanel.activeTab.vfsMode {
-                let internalPaths = sources.compactMap { $0.archiveInternalPath }
-                dismiss()
-                FileOperationManager.shared.extract(from: archivePath, entries: internalPaths, to: destinationDir)
-                return
-            } else if case .archive(let targetArchivePath, _) = viewModel.inactivePanel.activeTab.vfsMode {
-                // Target panel is inside an archive -> Pack into existing archive!
-                try ArchiveEngine.addFilesToArchive(
-                    sourcePaths: sources.map { $0.fullPath },
-                    archivePath: targetArchivePath
-                )
-                // F6: the originals go (to the Trash) once they are in the archive.
-                if isMove {
-                    try FileSystemEngine.deleteItems(atPaths: sources.map { $0.fullPath }, moveToTrash: true)
-                }
-            } else {
-                let opts = FileOperationOptions(
-                    targetMask: targetMask,
-                    overwritePolicy: overwritePolicy,
-                    preserveTimestamps: preserveTimestamps,
-                    preservePermissions: preservePermissions,
-                    verifyAfterCopy: verifyAfterCopy
-                )
-                // Runs in the background with the Total Commander style progress dialog.
-                dismiss()
-                if isMove {
-                    FileOperationManager.shared.move(sources.map { $0.fullPath }, to: destinationDir, options: opts)
-                } else {
-                    FileOperationManager.shared.copy(sources.map { $0.fullPath }, to: destinationDir, options: opts)
-                }
-                return
-            }
-            viewModel.activePanel.activeTab.selectedItemIDs.removeAll()
-            viewModel.leftPanel.reload()
-            viewModel.rightPanel.reload()
+        guard !isWorking else { return }
+        // Check if source is inside an archive (extract out of archive!)
+        if case .archive(let archivePath, _) = viewModel.activePanel.activeTab.vfsMode {
+            let internalPaths = sources.compactMap { $0.archiveInternalPath }
             dismiss()
-        } catch {
-            errorMessage = error.localizedDescription
+            FileOperationManager.shared.extract(from: archivePath, entries: internalPaths, to: destinationDir)
+        } else if case .archive(let targetArchivePath, _) = viewModel.inactivePanel.activeTab.vfsMode {
+            // Target panel is inside an archive -> Pack into existing archive!
+            // zip / tar run in the background: big files must not freeze the window.
+            let paths = sources.map { $0.fullPath }
+            let move = isMove
+            isWorking = true
+            errorMessage = nil
+            Task.detached(priority: .userInitiated) {
+                var failure: String?
+                do {
+                    try ArchiveEngine.addFilesToArchive(sourcePaths: paths, archivePath: targetArchivePath)
+                    // F6: the originals go (to the Trash) once they are in the archive.
+                    if move {
+                        try FileSystemEngine.deleteItems(atPaths: paths, moveToTrash: true)
+                    }
+                } catch {
+                    failure = error.localizedDescription
+                }
+                let message = failure
+                await MainActor.run {
+                    isWorking = false
+                    viewModel.leftPanel.reload()
+                    viewModel.rightPanel.reload()
+                    if let message {
+                        errorMessage = message
+                    } else {
+                        viewModel.activePanel.activeTab.selectedItemIDs.removeAll()
+                        dismiss()
+                    }
+                }
+            }
+        } else {
+            let opts = FileOperationOptions(
+                targetMask: targetMask,
+                overwritePolicy: overwritePolicy,
+                preserveTimestamps: preserveTimestamps,
+                preservePermissions: preservePermissions,
+                verifyAfterCopy: verifyAfterCopy
+            )
+            // Runs in the background with the Total Commander style progress dialog.
+            dismiss()
+            if isMove {
+                FileOperationManager.shared.move(sources.map { $0.fullPath }, to: destinationDir, options: opts)
+            } else {
+                FileOperationManager.shared.copy(sources.map { $0.fullPath }, to: destinationDir, options: opts)
+            }
         }
     }
 }
@@ -462,7 +490,9 @@ public struct ChangeAttributesSheetView: View {
     @ObservedObject var viewModel: CommanderViewModel
     public let items: [FileItem]
 
-    @State private var changePermissions: Bool = true
+    // Opt-in: with several items (or Recurse) the first item's mode would be applied to all of them
+    // (a file's 644 makes folders untraversable) when the dialog is only used for flags or dates.
+    @State private var changePermissions: Bool = false
     @State private var ownerRead: Bool = true
     @State private var ownerWrite: Bool = true
     @State private var ownerExec: Bool = false
@@ -587,7 +617,11 @@ public struct ChangeAttributesSheetView: View {
                         finderTagColor: changeFlags ? tagColor : nil,
                         recurseSubdirectories: recurseSubdirectories
                     )
-                    try? FileSystemEngine.changeAttributes(forPaths: items.map { $0.fullPath }, request: req)
+                    do {
+                        try FileSystemEngine.changeAttributes(forPaths: items.map { $0.fullPath }, request: req)
+                    } catch {
+                        viewModel.statusBannerMessage = "Change attributes failed: " + error.localizedDescription
+                    }
                     viewModel.leftPanel.reload()
                     viewModel.rightPanel.reload()
                     dismiss()
@@ -623,14 +657,27 @@ public struct ChecksumCreateSheetView: View {
                 Spacer()
                 Button("Cancel") { dismiss() }
                 Button("OK") {
-                    _ = try? ChecksumEngine.createChecksumManifest(
-                        forFiles: files.map { $0.fullPath },
-                        kind: kind,
-                        separateFilePerItem: separatePerFile
-                    )
-                    viewModel.leftPanel.reload()
-                    viewModel.rightPanel.reload()
+                    // Hashing big files takes a while: done in the background, result in the status bar.
+                    let paths = files.map { $0.fullPath }
+                    let k = kind, separate = separatePerFile
+                    let vm = viewModel
                     dismiss()
+                    vm.statusBannerMessage = "Creating checksums…"
+                    Task.detached(priority: .userInitiated) {
+                        var text: String
+                        do {
+                            let created = try ChecksumEngine.createChecksumManifest(forFiles: paths, kind: k, separateFilePerItem: separate)
+                            text = "Created \(created.count) checksum file(s)"
+                        } catch {
+                            text = "Checksum failed: " + error.localizedDescription
+                        }
+                        let message = text
+                        await MainActor.run {
+                            vm.statusBannerMessage = message
+                            vm.leftPanel.reload()
+                            vm.rightPanel.reload()
+                        }
+                    }
                 }
                 .keyboardShortcut(.defaultAction)
             }
@@ -644,6 +691,8 @@ public struct ChecksumVerifySheetView: View {
     @ObservedObject var viewModel: CommanderViewModel
     public let manifestPath: String
     @State private var rows: [ChecksumVerificationRow] = []
+    @State private var isVerifying = true
+    @State private var verifyError: String? = nil
     private func dismiss() { CommanderDialog.close(viewModel) }
 
 
@@ -673,7 +722,7 @@ public struct ChecksumVerifySheetView: View {
 
             HStack {
                 let okCount = rows.filter { $0.status == .ok }.count
-                Text("Result: \(okCount) / \(rows.count) OK")
+                Text(isVerifying ? "Verifying…" : (verifyError ?? "Result: \(okCount) / \(rows.count) OK"))
                     .font(.subheadline)
                 Spacer()
                 Button("Close") { dismiss() }
@@ -683,7 +732,23 @@ public struct ChecksumVerifySheetView: View {
         .padding(20)
         .frame(width: 660, height: 420)
         .onAppear {
-            rows = (try? ChecksumEngine.verifyChecksumManifest(atPath: manifestPath)) ?? []
+            // Hashing runs in the background: big files must not freeze the window.
+            let path = manifestPath
+            Task.detached(priority: .userInitiated) {
+                var found: [ChecksumVerificationRow] = []
+                var failure: String?
+                do {
+                    found = try ChecksumEngine.verifyChecksumManifest(atPath: path)
+                } catch {
+                    failure = error.localizedDescription
+                }
+                let result = found, message = failure
+                await MainActor.run {
+                    rows = result
+                    verifyError = message
+                    isVerifying = false
+                }
+            }
         }
     }
 }
@@ -713,10 +778,25 @@ public struct SplitCombineEncodeSheetViews {
                     Spacer()
                     Button("Cancel") { dismiss() }
                     Button("OK") {
-                        _ = try? SplitCombineEngine.splitFile(atPath: file.fullPath, toDirectory: destinationDir, bytesPerPart: bytesPerPart)
-                        viewModel.leftPanel.reload()
-                        viewModel.rightPanel.reload()
+                        let source = file.fullPath, target = destinationDir, size = bytesPerPart
+                        let vm = viewModel
                         dismiss()
+                        vm.statusBannerMessage = "Splitting \(file.name)…"
+                        Task.detached(priority: .userInitiated) {
+                            var text: String
+                            do {
+                                let parts = try SplitCombineEngine.splitFile(atPath: source, toDirectory: target, bytesPerPart: size)
+                                text = "Split into \(parts.count) file(s)"
+                            } catch {
+                                text = "Split failed: " + error.localizedDescription
+                            }
+                            let message = text
+                            await MainActor.run {
+                                vm.statusBannerMessage = message
+                                vm.leftPanel.reload()
+                                vm.rightPanel.reload()
+                            }
+                        }
                     }
                     .keyboardShortcut(.defaultAction)
                 }
@@ -746,12 +826,25 @@ public struct SplitCombineEncodeSheetViews {
                     Spacer()
                     Button("Cancel") { dismiss() }
                     Button("OK") {
-                        if let res = try? SplitCombineEngine.combineFiles(startingFromPath: partOrCRC.fullPath, toDirectory: destinationDir) {
-                            viewModel.statusBannerMessage = "Combined \(res.partsCombined) parts (\(res.totalBytes) B) — CRC32: \(res.actualCRC) (\(res.crcVerified ? "OK" : "MISMATCH"))"
-                        }
-                        viewModel.leftPanel.reload()
-                        viewModel.rightPanel.reload()
+                        let source = partOrCRC.fullPath, target = destinationDir
+                        let vm = viewModel
                         dismiss()
+                        vm.statusBannerMessage = "Combining \(partOrCRC.name)…"
+                        Task.detached(priority: .userInitiated) {
+                            var text: String
+                            do {
+                                let res = try SplitCombineEngine.combineFiles(startingFromPath: source, toDirectory: target)
+                                text = "Combined \(res.partsCombined) parts (\(res.totalBytes) B) — CRC32: \(res.actualCRC) (\(res.crcVerified ? "OK" : "MISMATCH"))"
+                            } catch {
+                                text = "Combine failed: " + error.localizedDescription
+                            }
+                            let message = text
+                            await MainActor.run {
+                                vm.statusBannerMessage = message
+                                vm.leftPanel.reload()
+                                vm.rightPanel.reload()
+                            }
+                        }
                     }
                     .keyboardShortcut(.defaultAction)
                 }
@@ -779,10 +872,24 @@ public struct SplitCombineEncodeSheetViews {
                     Spacer()
                     Button("Cancel") { dismiss() }
                     Button("OK") {
-                        _ = try? EncodeDecodeEngine.encodeFile(atPath: file.fullPath, toDirectory: destinationDir, format: format)
-                        viewModel.leftPanel.reload()
-                        viewModel.rightPanel.reload()
+                        let source = file.fullPath, target = destinationDir, fmt = format
+                        let vm = viewModel
                         dismiss()
+                        Task.detached(priority: .userInitiated) {
+                            var text: String
+                            do {
+                                let out = try EncodeDecodeEngine.encodeFile(atPath: source, toDirectory: target, format: fmt)
+                                text = "Encoded to " + (out as NSString).lastPathComponent
+                            } catch {
+                                text = "Encode failed: " + error.localizedDescription
+                            }
+                            let message = text
+                            await MainActor.run {
+                                vm.statusBannerMessage = message
+                                vm.leftPanel.reload()
+                                vm.rightPanel.reload()
+                            }
+                        }
                     }
                     .keyboardShortcut(.defaultAction)
                 }
@@ -808,10 +915,24 @@ public struct SplitCombineEncodeSheetViews {
                     Spacer()
                     Button("Cancel") { dismiss() }
                     Button("OK") {
-                        _ = try? EncodeDecodeEngine.decodeFile(atPath: file.fullPath, toDirectory: destinationDir)
-                        viewModel.leftPanel.reload()
-                        viewModel.rightPanel.reload()
+                        let source = file.fullPath, target = destinationDir
+                        let vm = viewModel
                         dismiss()
+                        Task.detached(priority: .userInitiated) {
+                            var text: String
+                            do {
+                                let out = try EncodeDecodeEngine.decodeFile(atPath: source, toDirectory: target)
+                                text = "Decoded to " + (out as NSString).lastPathComponent
+                            } catch {
+                                text = "Decode failed: " + error.localizedDescription
+                            }
+                            let message = text
+                            await MainActor.run {
+                                vm.statusBannerMessage = message
+                                vm.leftPanel.reload()
+                                vm.rightPanel.reload()
+                            }
+                        }
                     }
                     .keyboardShortcut(.defaultAction)
                 }

@@ -118,7 +118,9 @@ final class FileOperationManager: ObservableObject {
     }
 
     private func enqueue(_ job: Job, background: Bool) {
-        if current == nil {
+        // A failed job's error or a password question still on screen (outcome not .running) holds
+        // the queue: starting now would wipe that panel and strand the job waiting for its password.
+        if current == nil && outcome == .running {
             run(job, showDialog: !background)
         } else {
             queued.append(job)

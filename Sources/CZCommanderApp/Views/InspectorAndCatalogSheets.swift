@@ -162,7 +162,17 @@ public struct ExportFileListSheetView: View {
                     statusMessage = "Copied to clipboard!"
                 }
                 Button("Save to File") {
-                    try? generatedContent.write(toFile: outputFilePath, atomically: true, encoding: .utf8)
+                    // Never replace a file that is already there (the default name "filelist.txt" may be the user's).
+                    if FileManager.default.fileExists(atPath: outputFilePath) {
+                        statusMessage = "Not saved: \((outputFilePath as NSString).lastPathComponent) already exists. Choose another name."
+                        return
+                    }
+                    do {
+                        try generatedContent.write(toFile: outputFilePath, atomically: true, encoding: .utf8)
+                    } catch {
+                        statusMessage = "Not saved: " + error.localizedDescription
+                        return
+                    }
                     viewModel.leftPanel.reload()
                     viewModel.rightPanel.reload()
                     dismiss()
