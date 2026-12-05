@@ -219,6 +219,10 @@ struct RemovedLoginItem: Codable, Hashable, Sendable {
 }
 
 enum StartupStore {
+    /// Serialises load-modify-save: the window runs several switches (and a reload) at once,
+    /// and without it one removed login item could overwrite the record of another.
+    static let lock = NSLock()
+
     static func load(_ path: String) -> [RemovedLoginItem] {
         guard let data = FileManager.default.contents(atPath: path) else { return [] }
         let decoder = JSONDecoder()
@@ -488,12 +492,14 @@ public enum StartupEngine {
         }
 
         // Forget removed items that were added again by hand.
+        StartupStore.lock.lock()
         var remembered = StartupStore.load(env.storePath)
         let kept = remembered.filter { rec in !live.contains { $0.path == rec.path } }
         if kept.count != remembered.count, error == nil {
             try? StartupStore.save(kept, to: env.storePath)
             remembered = kept
         }
+        StartupStore.lock.unlock()
 
         func make(name: String, path: String, hidden: Bool, enabled: Bool, removedByUs: Bool) -> StartupItem {
             let app = enclosingApp(of: path)
@@ -572,10 +578,21 @@ public enum StartupEngine {
     }
 
     private static func removeLoginItem(_ item: StartupItem, _ env: StartupEnvironment) -> StartupActionResult {
+        // The removal goes by name: refuse when another login item (a different app) has the same
+        // name, or it would be removed too without being remembered.
+        let listing = env.runner.run("/usr/bin/osascript", osascriptArguments(listLoginItemsScript), timeout: 120)
+        if listing.status == 0 {
+            let ownPath = item.programPath ?? ""
+            if parseLoginItems(listing.output).contains(where: { $0.name.caseInsensitiveCompare(item.name) == .orderedSame && $0.path != ownPath }) {
+                return StartupActionResult(success: false, message: "Several login items are called \(item.name). Remove this one in System Settings → General → Login Items.")
+            }
+        }
         let r = env.runner.run("/usr/bin/osascript", osascriptArguments(removeLoginItemScript, [item.name]), timeout: 120)
         guard r.status == 0 else {
             return StartupActionResult(success: false, message: friendlyAppleScriptError(r.error).text)
         }
+        StartupStore.lock.lock()
+        defer { StartupStore.lock.unlock() }
         var remembered = StartupStore.load(env.storePath)
         let path = item.programPath ?? ""
         remembered.removeAll { $0.path == path }
@@ -600,9 +617,11 @@ public enum StartupEngine {
         guard r.status == 0 else {
             return StartupActionResult(success: false, message: friendlyAppleScriptError(r.error).text)
         }
+        StartupStore.lock.lock()
         var remembered = StartupStore.load(env.storePath)
         remembered.removeAll { $0.path == path }
         try? StartupStore.save(remembered, to: env.storePath)
+        StartupStore.lock.unlock()
         return StartupActionResult(success: true, message: "\(item.name) is on again. It opens at your next login.")
     }
 }

@@ -154,6 +154,12 @@ final class AppUninstallerSession: ObservableObject {
     }
 
     func select(path: String) {
+        // A link to an app (dropped, or under the panel cursor): work on the app it points to.
+        // Otherwise only the link would go to the Trash while the real app's data was removed.
+        var path = path
+        if AppUninstallEngine.isSymlinkPath(path) {
+            path = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        }
         guard selectedPath != path || plan == nil else { return }
         if !apps.contains(where: { $0.path == path }), let app = AppUninstallEngine.loadApp(at: path) {
             apps.append(app)
