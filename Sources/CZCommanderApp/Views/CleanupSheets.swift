@@ -56,6 +56,8 @@ final class CleanupSession: ObservableObject {
 
     private var cancellation = CleanupCancellation()
     private var generation = 0
+    /// The sheet is gone: no automatic rescan after a running clean finishes.
+    private var isClosed = false
 
     nonisolated static func environment() -> CleanupEnvironment {
         let running = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleIdentifier })
@@ -66,7 +68,13 @@ final class CleanupSession: ObservableObject {
         cancellation.cancel()
     }
 
+    func close() {
+        isClosed = true
+        cancellation.cancel()
+    }
+
     func scan(keepReport: Bool = false) {
+        isClosed = false
         cancellation.cancel()
         let cancel = CleanupCancellation()
         cancellation = cancel
@@ -118,7 +126,7 @@ final class CleanupSession: ObservableObject {
             await MainActor.run {
                 session.report = rep
                 onFinished()
-                session.scan(keepReport: true)
+                if !session.isClosed { session.scan(keepReport: true) }
             }
         }
     }
@@ -230,7 +238,7 @@ struct CleanupSheetView: View {
         .padding(18)
         .frame(width: 920, height: 600)
         .onAppear { session.scan() }
-        .onDisappear { session.cancel() }
+        .onDisappear { session.close() }
     }
 
     // MARK: Header
@@ -712,6 +720,9 @@ struct EmptyTrashSheetView: View {
     private func finish(_ text: String) {
         viewModel.leftPanel.reload()
         viewModel.rightPanel.reload()
+        // The user may have cancelled (closed this dialog) or opened another one meanwhile:
+        // never close that one, and do not claim success for a cancelled run.
+        guard viewModel.activeSheet?.id == ActiveCommanderSheet.emptyTrash.id else { return }
         viewModel.statusBannerMessage = text
         CommanderDialog.close(viewModel)
     }
@@ -728,7 +739,9 @@ struct EmptyTrashSheetView: View {
             await MainActor.run {
                 isWorking = false
                 let freed = FileItem.formatByteCount(report.freedBytes)
-                if report.failures.isEmpty {
+                if report.wasCancelled {
+                    finish("Emptying the Trash was stopped: \(report.deletedPaths.count) item(s), \(freed) freed")
+                } else if report.failures.isEmpty {
                     finish("Trash emptied: \(report.deletedPaths.count) item(s), \(freed) freed")
                 } else {
                     summary = after

@@ -808,9 +808,29 @@ public enum CleanupEngine {
                 report.failures.append(CleanupFailure(path: item.path, reason: "Refused: \(reason)"))
                 continue
             }
-            guard CleanupFS.exists(item.path) else {
+            guard let current = CleanupFS.lstatInfo(item.path) else {
                 report.deletedPaths.append(item.path)   // already gone
                 continue
+            }
+            // The scan never offers a symlink outside the Trash; if the item became one since
+            // (or was swapped for one), do not touch it: moving "its contents" to the Trash
+            // would follow the link.
+            if rule.category != .trash && (current.st_mode & S_IFMT) == S_IFLNK {
+                report.failures.append(CleanupFailure(path: item.path, reason: "Refused: Is now a symbolic link"))
+                continue
+            }
+            // Age limit and in-use check again: the scan result may be old by now, and a
+            // running app may have started using this temporary folder since.
+            if rule.minAgeDays > 0 {
+                var scratch = Set<CleanupFileKey>()
+                let stats = CleanupFS.measure(item.path, seen: &scratch, cancellation: cancellation)
+                if cancellation?.isCancelled == true { report.wasCancelled = true; break }
+                let newest = max(stats.newest, CleanupFS.modificationSeconds(current))
+                let cutoff = Int(env.now.timeIntervalSince1970) - rule.minAgeDays * 86_400
+                if stats.hasSpecialFiles || newest > cutoff {
+                    report.failures.append(CleanupFailure(path: item.path, reason: "Skipped: changed since the scan (in use)"))
+                    continue
+                }
             }
 
             if moveToTrash && rule.category != .trash {
