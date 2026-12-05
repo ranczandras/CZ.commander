@@ -710,16 +710,33 @@ public final class PanelController: ObservableObject {
     public func goBack() {
         guard let prev = activeTab.historyBackStack.popLast() else { return }
         activeTab.historyForwardStack.append(activeTab.currentPath)
-        activeTab.currentPath = prev
-        activeTab.vfsMode = .localDirectory(path: prev)
-        reload()
+        showHistoryEntry(prev)
     }
 
     public func goForward() {
         guard let next = activeTab.historyForwardStack.popLast() else { return }
         activeTab.historyBackStack.append(activeTab.currentPath)
-        activeTab.currentPath = next
-        activeTab.vfsMode = .localDirectory(path: next)
+        showHistoryEntry(next)
+    }
+
+    /// Shows a Back / Forward entry without recording history again. Dropbox places ("dbx:…")
+    /// return to Dropbox; they are not local folders.
+    private func showHistoryEntry(_ path: String) {
+        if DropboxLocation.isDropboxPath(path), let loc = DropboxLocation(fullPath: path) {
+            var origin = activeTab.currentPath
+            if case .dropbox(_, let o) = activeTab.vfsMode { origin = o }
+            if DropboxLocation.isDropboxPath(origin) { origin = NSHomeDirectory() }
+            activeTab.currentPath = loc.fullPath
+            activeTab.vfsMode = .dropbox(location: loc, origin: origin)
+        } else {
+            activeTab.currentPath = path
+            activeTab.vfsMode = .localDirectory(path: path)
+        }
+        clearSelection()
+        activeTab.quickFilter = ""
+        isQuickFilterVisible = false
+        cursorItemID = nil
+        cursorIndex = 0
         reload()
     }
 
@@ -960,12 +977,15 @@ public final class PanelController: ObservableObject {
 
     public func addNewTab(atPath path: String? = nil) {
         let target = path ?? activeTab.currentPath
-        let newTab = FolderTab(
+        var newTab = FolderTab(
             currentPath: target,
             viewMode: activeTab.viewMode,
             sortColumn: activeTab.sortColumn,
             sortAscending: activeTab.sortAscending
         )
+        // A copy of a Dropbox / archive / remote place stays that kind of place (its path is not a
+        // local folder).
+        if path == nil { newTab.vfsMode = activeTab.vfsMode; newTab.currentPath = activeTab.currentPath }
         tabs.append(newTab)
         activeTabIndex = tabs.count - 1
         cursorIndex = 0
@@ -975,7 +995,7 @@ public final class PanelController: ObservableObject {
     }
 
     public func duplicateActiveTab() {
-        let copy = FolderTab(
+        var copy = FolderTab(
             customTitle: activeTab.customTitle,
             currentPath: activeTab.currentPath,
             lockState: .unlocked,
@@ -983,6 +1003,8 @@ public final class PanelController: ObservableObject {
             sortColumn: activeTab.sortColumn,
             sortAscending: activeTab.sortAscending
         )
+        copy.vfsMode = activeTab.vfsMode
+        copy.currentPath = activeTab.currentPath
         tabs.insert(copy, at: activeTabIndex + 1)
         activeTabIndex += 1
         cursorIndex = 0
@@ -1481,22 +1503,34 @@ public final class CommanderViewModel: ObservableObject {
     }
 
     public func triggerF4Edit(createNew: Bool = false) {
+        // A new file never takes the name of one that exists ("new_file (2).txt").
+        func newFilePath() -> String {
+            FileSystemEngine.uniqueFilePath(for: (activePanel.currentPath as NSString).appendingPathComponent("new_file.txt"))
+        }
         if createNew {
-            let newFilePath = (activePanel.currentPath as NSString).appendingPathComponent("new_file.txt")
-            activeSheet = .editor(filePath: newFilePath, isNewFile: true)
+            guard case .localDirectory = activePanel.activeTab.vfsMode else {
+                statusBannerMessage = "New files can only be created in a folder on this Mac."
+                return
+            }
+            activeSheet = .editor(filePath: newFilePath(), isNewFile: true)
             return
         }
         if let item = activePanel.actionableItems.first(where: { !$0.isDirectory }) {
-            if let archPath = item.archiveContainerPath,
-               let internalPath = item.archiveInternalPath,
-               let tempFile = try? ArchiveEngine.extractEntryToTemporaryFile(archivePath: archPath, internalPath: internalPath) {
-                activeSheet = .editor(filePath: tempFile, isNewFile: false)
+            if let archPath = item.archiveContainerPath, let internalPath = item.archiveInternalPath {
+                // Changes would only reach a temporary copy, never the archive: show it read-only.
+                if let tempFile = try? ArchiveEngine.extractEntryToTemporaryFile(archivePath: archPath, internalPath: internalPath) {
+                    activeSheet = .lister(filePath: tempFile, initialMode: .text)
+                    statusBannerMessage = "Files inside an archive open read-only. Unpack the file to edit it."
+                } else {
+                    statusBannerMessage = "Could not extract \(item.name) from the archive."
+                }
                 return
             }
+            if refuseUnlessLocalFiles([activePanel]) { return }
             activeSheet = .editor(filePath: item.fullPath, isNewFile: false)
         } else {
-            let newFilePath = (activePanel.currentPath as NSString).appendingPathComponent("new_file.txt")
-            activeSheet = .editor(filePath: newFilePath, isNewFile: true)
+            guard case .localDirectory = activePanel.activeTab.vfsMode else { return }
+            activeSheet = .editor(filePath: newFilePath(), isNewFile: true)
         }
     }
 
@@ -1526,6 +1560,25 @@ public final class CommanderViewModel: ObservableObject {
 
     /// FTP / SFTP panels list remote paths that look like local ones (`/Users/x/…`): file
     /// operations there would act on this Mac's files of the same name, so they are refused.
+    /// Tools that work on files of this Mac (rename, pack, attributes, split, checksums, …) are
+    /// refused on FTP / SFTP and Dropbox panels: their paths are not local files, and a local file
+    /// with the same path would be changed instead.
+    private func refuseUnlessLocalFiles(_ panels: [PanelController]) -> Bool {
+        for panel in panels {
+            switch panel.activeTab.vfsMode {
+            case .remote:
+                statusBannerMessage = "This tool is not available on FTP / SFTP panels."
+                return true
+            case .dropbox:
+                statusBannerMessage = "This tool is not available on Dropbox panels: copy the files to this Mac first."
+                return true
+            default:
+                continue
+            }
+        }
+        return false
+    }
+
     private func refuseOnRemotePanel(_ panels: [PanelController]) -> Bool {
         guard panels.contains(where: { if case .remote = $0.activeTab.vfsMode { return true }; return false }) else { return false }
         statusBannerMessage = "Copy, move, rename and delete are not available on FTP / SFTP panels yet."
@@ -1609,6 +1662,9 @@ public final class CommanderViewModel: ObservableObject {
             statusBannerMessage = "No item selected to delete!"
             return
         }
+        // Entries removed from inside an archive cannot go to the Trash: say so in the question.
+        var permanent = permanent
+        if case .archive = activePanel.activeTab.vfsMode { permanent = true }
         activeSheet = .deleteConfirm(items: items, permanent: permanent, secureWipe: secureWipe)
     }
 
@@ -1671,6 +1727,10 @@ public final class CommanderViewModel: ObservableObject {
             inactivePanel.reload()
             statusBannerMessage = "Deleted \(items.count) item(s)"
         } catch {
+            // Part of the selection may be gone already: show the real state, not a stale list.
+            activePanel.clearSelection()
+            activePanel.reload()
+            inactivePanel.reload()
             statusBannerMessage = error.localizedDescription
         }
     }
@@ -1678,6 +1738,7 @@ public final class CommanderViewModel: ObservableObject {
     // MARK: - Power Tool Triggers
 
     public func openMultiRename() {
+        if refuseUnlessLocalFiles([activePanel]) { return }
         let selected = activePanel.selectedItemsOnly
         if !selected.isEmpty {
             activeSheet = .multiRename(items: selected)
@@ -1692,6 +1753,7 @@ public final class CommanderViewModel: ObservableObject {
     }
 
     public func openPackDialog() {
+        if refuseUnlessLocalFiles([activePanel, inactivePanel]) { return }
         let items = activePanel.actionableItems
         guard !items.isEmpty else {
             statusBannerMessage = "No items to pack!"
@@ -1701,6 +1763,7 @@ public final class CommanderViewModel: ObservableObject {
     }
 
     public func openUnpackDialog() {
+        if refuseUnlessLocalFiles([activePanel, inactivePanel]) { return }
         let archives = activePanel.actionableItems.filter { $0.isUnpackable }
         if !archives.isEmpty {
             activeSheet = .unpackDialog(archives: archives, destinationDir: inactivePanel.currentPath)
@@ -1715,6 +1778,7 @@ public final class CommanderViewModel: ObservableObject {
     }
 
     public func testSelectedArchives() {
+        if refuseUnlessLocalFiles([activePanel]) { return }
         let items = activePanel.actionableItems.filter { $0.isArchive }
         guard !items.isEmpty else {
             statusBannerMessage = "No archive selected"
@@ -1733,6 +1797,7 @@ public final class CommanderViewModel: ObservableObject {
     }
 
     public func openCompareByContent() {
+        if refuseUnlessLocalFiles([activePanel, inactivePanel]) { return }
         let activeSel = activePanel.selectedItemsOnly.filter { !$0.isDirectory }
         if activeSel.count == 2 {
             activeSheet = .compareByContent(leftPath: activeSel[0].fullPath, rightPath: activeSel[1].fullPath)
@@ -1760,6 +1825,7 @@ public final class CommanderViewModel: ObservableObject {
     }
 
     public func openChecksumCreator() {
+        if refuseUnlessLocalFiles([activePanel]) { return }
         let files = activePanel.actionableItems.filter { !$0.isDirectory }
         guard !files.isEmpty else {
             statusBannerMessage = "Select at least one file to create checksum!"
@@ -1769,11 +1835,13 @@ public final class CommanderViewModel: ObservableObject {
     }
 
     public func openChecksumVerifier() {
+        if refuseUnlessLocalFiles([activePanel]) { return }
         guard let focused = activePanel.actionableItems.first(where: { !$0.isDirectory }) else { return }
         activeSheet = .checksumVerify(manifestPath: focused.fullPath)
     }
 
     public func openSplitFile() {
+        if refuseUnlessLocalFiles([activePanel, inactivePanel]) { return }
         guard let focused = activePanel.actionableItems.first(where: { !$0.isDirectory }) else {
             statusBannerMessage = "Select a file to split!"
             return
@@ -1782,6 +1850,7 @@ public final class CommanderViewModel: ObservableObject {
     }
 
     public func openCombineFiles() {
+        if refuseUnlessLocalFiles([activePanel, inactivePanel]) { return }
         guard let focused = activePanel.actionableItems.first(where: { !$0.isDirectory }) else {
             statusBannerMessage = "Select a .001 or .crc file to combine!"
             return
@@ -1790,16 +1859,19 @@ public final class CommanderViewModel: ObservableObject {
     }
 
     public func openEncodeFile() {
+        if refuseUnlessLocalFiles([activePanel, inactivePanel]) { return }
         guard let focused = activePanel.actionableItems.first(where: { !$0.isDirectory }) else { return }
         activeSheet = .encodeFile(file: focused, destinationDir: inactivePanel.currentPath)
     }
 
     public func openDecodeFile() {
+        if refuseUnlessLocalFiles([activePanel, inactivePanel]) { return }
         guard let focused = activePanel.actionableItems.first(where: { !$0.isDirectory }) else { return }
         activeSheet = .decodeFile(file: focused, destinationDir: inactivePanel.currentPath)
     }
 
     public func openChangeAttributes() {
+        if refuseUnlessLocalFiles([activePanel]) { return }
         let items = activePanel.actionableItems
         guard !items.isEmpty else { return }
         activeSheet = .changeAttributes(items: items)

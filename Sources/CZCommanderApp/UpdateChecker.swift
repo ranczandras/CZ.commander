@@ -143,10 +143,11 @@ final class UpdateChecker: ObservableObject {
             return
         }
         installStatus = "Downloading CZ.commander \(update.version)…"
+        let running = currentVersion
         Task {
+            let fm = FileManager.default
+            let work = fm.temporaryDirectory.appendingPathComponent("CZ.commander-update-\(UUID().uuidString)")
             do {
-                let fm = FileManager.default
-                let work = fm.temporaryDirectory.appendingPathComponent("CZ.commander-update-\(UUID().uuidString)")
                 try fm.createDirectory(at: work, withIntermediateDirectories: true)
 
                 var request = URLRequest(url: zipURL)
@@ -165,10 +166,30 @@ final class UpdateChecker: ObservableObject {
                     guard let app = try fm.contentsOfDirectory(at: unpacked, includingPropertiesForKeys: nil)
                         .first(where: { $0.pathExtension == "app" }) else { throw UpdateError.message("The download contains no app.") }
                     try Self.verifySameSigner(newApp: app)
+                    // The bundle itself must be newer than this app (not only the release tag).
+                    let info = NSDictionary(contentsOf: app.appendingPathComponent("Contents/Info.plist"))
+                    guard info?["CFBundleIdentifier"] as? String == Bundle.main.bundleIdentifier,
+                          let newVersion = info?["CFBundleShortVersionString"] as? String,
+                          AppVersion.isNewer(newVersion, than: running) else {
+                        throw UpdateError.message("The download does not contain a newer CZ.commander.")
+                    }
                     return app
                 }.value
-                try Self.replaceAndRelaunch(newApp: newApp, work: work)
+                // A copy or download may have started while the update was downloading.
+                if FileOperationManager.shared.isBusy || YouTubeDownloadManager.shared.hasActiveJobs {
+                    try? fm.removeItem(at: work)
+                    installStatus = nil
+                    report("Finish (or cancel) the running copy / download first, then install the update.")
+                    return
+                }
+                let helper = try Self.replaceAndRelaunch(newApp: newApp, work: work)
+                // Still here: quitting was cancelled. The helper must not swap the app at some later quit.
+                helper.terminate()
+                try? fm.removeItem(at: work)
+                installStatus = nil
+                report("The update was not installed because CZ.commander did not quit.")
             } catch {
+                try? fm.removeItem(at: work)
                 installStatus = nil
                 report("Update failed: \(error.localizedDescription) Opening the release page instead.")
                 openReleasePage()
@@ -203,7 +224,7 @@ final class UpdateChecker: ObservableObject {
     }
 
     /// A detached helper waits for this process to quit, swaps the bundle and opens the new app.
-    private static func replaceAndRelaunch(newApp: URL, work: URL) throws {
+    private static func replaceAndRelaunch(newApp: URL, work: URL) throws -> Process {
         let target = Bundle.main.bundleURL
         // Paths go in as arguments (never pasted into the script). The old bundle comes back only
         // if the new one could not be copied, and a half-copied bundle is removed first.
@@ -211,13 +232,13 @@ final class UpdateChecker: ObservableObject {
         #!/bin/sh
         PID="$1"; T="$2"; NEW="$3"; WORK="$4"
         while kill -0 "$PID" 2>/dev/null; do sleep 0.2; done
-        rm -rf "$T.old"
-        if mv "$T" "$T.old"; then
+        OLD="$T.old.$$"
+        if [ ! -e "$OLD" ] && mv "$T" "$OLD"; then
           if /usr/bin/ditto "$NEW" "$T"; then
-            rm -rf "$T.old"
+            rm -rf "$OLD"
           else
             rm -rf "$T"
-            mv "$T.old" "$T"
+            mv "$OLD" "$T"
           fi
         fi
         /usr/bin/xattr -dr com.apple.quarantine "$T" 2>/dev/null
@@ -232,6 +253,7 @@ final class UpdateChecker: ObservableObject {
                             target.path, newApp.path, work.path]
         try helper.run()
         NSApp.terminate(nil)
+        return helper
     }
 
     nonisolated private static func run(_ tool: String, _ args: [String]) throws {

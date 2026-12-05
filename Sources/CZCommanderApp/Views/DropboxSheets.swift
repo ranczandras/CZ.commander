@@ -115,9 +115,15 @@ struct DropboxAccountSheetView: View {
                         DropboxClient.shared.signOut()
                         DropboxPanelCache.shared.invalidateAll()
                         signedIn = false
-                        for panel in [viewModel.leftPanel, viewModel.rightPanel] where panel.dropboxLocation != nil {
-                            panel.goUp()
-                            while panel.dropboxLocation != nil { panel.goUp() }
+                        for panel in [viewModel.leftPanel, viewModel.rightPanel] {
+                            for index in panel.tabs.indices {
+                                if case .dropbox(_, let origin) = panel.tabs[index].vfsMode {
+                                    panel.tabs[index].currentPath = origin
+                                    panel.tabs[index].vfsMode = .localDirectory(path: origin)
+                                }
+                            }
+                            panel.leaveDropbox()
+                            panel.reload()
                         }
                     }
                 }

@@ -20,14 +20,36 @@ BUILD_DIR="${CZ_BUILD_DIR:-$HOME/.cache/czcommander-build}"
 GH="${GH:-$(command -v gh || echo "$HOME/.local/bin/gh")}"
 cd "$PROJECT_DIR"
 
+if [[ ! "$VERSION" =~ '^[0-9]+\.[0-9]+(\.[0-9]+)?$' ]]; then
+    echo "Version must look like 1.2.3 (got '$VERSION')." >&2
+    exit 1
+fi
+
 if [[ -n "$(git status --porcelain)" ]]; then
     echo "Working tree is not clean; commit or stash first." >&2
     exit 1
 fi
 
-echo "$VERSION" > VERSION
+# Older releases are deleted at the end: a lower version would leave nothing newer to update to.
+CURRENT="$(tr -d '[:space:]' < VERSION)"
+if [[ "$(printf '%s\n%s\n' "$CURRENT" "$VERSION" | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)" != "$VERSION" || "$CURRENT" == "$VERSION" ]]; then
+    echo "Version $VERSION is not newer than the current $CURRENT." >&2
+    exit 1
+fi
+if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null || git ls-remote --exit-code --tags origin "v$VERSION" >/dev/null 2>&1; then
+    echo "Tag v$VERSION already exists." >&2
+    exit 1
+fi
 
-CZ_SKIP_INSTALL=1 zsh ./build_app.sh
+echo "$VERSION" > VERSION
+# Until the release commit exists, a failure puts VERSION back (so the script can simply be re-run).
+trap 'git checkout -- VERSION CZ.commander.zip 2>/dev/null' EXIT
+
+CZ_REQUIRE_SIGN_ID=1 CZ_SKIP_INSTALL=1 zsh ./build_app.sh
+if /usr/bin/codesign -dr - "$BUILD_DIR/stage/CZ.commander.app" 2>&1 | grep -q "cdhash"; then
+    echo "The build is not signed with the stable certificate; installed copies would refuse the update." >&2
+    exit 1
+fi
 
 ZIP="$BUILD_DIR/CZ.commander.zip"
 rm -f "$ZIP"
@@ -37,6 +59,7 @@ rm -f "$ZIP"
 cp "$ZIP" "$PROJECT_DIR/CZ.commander.zip"
 git add VERSION CZ.commander.zip
 git commit -m "Release v$VERSION"
+trap - EXIT
 
 git tag "v$VERSION"
 git push

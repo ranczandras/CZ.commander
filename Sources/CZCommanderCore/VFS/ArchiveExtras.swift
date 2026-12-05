@@ -62,6 +62,7 @@ extension ArchiveEngine {
         var target = (folder as NSString).appendingPathComponent(name.isEmpty ? "unpacked" : name)
         let inputSize = ((try? fm.attributesOfItem(atPath: path)[.size]) as? NSNumber)?.int64Value ?? 0
 
+        var replaceExisting = false
         if let attrs = try? fm.attributesOfItem(atPath: target) {
             let conflict = TransferConflict(
                 sourceName: (target as NSString).lastPathComponent, sourcePath: path, sourceSize: nil,
@@ -72,7 +73,14 @@ extension ArchiveEngine {
             case .skip: return folder
             case .renameCopy: target = FileSystemEngine.uniqueFilePath(for: target)
             case .renameExisting: try fm.moveItem(atPath: target, toPath: FileSystemEngine.uniqueFilePath(for: target))
-            case .overwrite: try FileSystemEngine.removeExistingUnlockingIfNeeded(atPath: target)
+            case .overwrite:
+                // The old file is replaced only once the new one is complete; a folder of the same
+                // name is never deleted for a file (the file gets a new name instead).
+                if (attrs[.type] as? FileAttributeType) == .typeDirectory {
+                    target = FileSystemEngine.uniqueFilePath(for: target)
+                } else {
+                    replaceExisting = true
+                }
             }
         }
 
@@ -103,7 +111,17 @@ extension ArchiveEngine {
             try? fm.removeItem(atPath: part)
             throw error
         }
-        try fm.moveItem(atPath: part, toPath: target)
+        if replaceExisting && fm.fileExists(atPath: target) {
+            FileSystemEngine.unlockForReplace(atPath: target)
+            do {
+                _ = try fm.replaceItemAt(URL(fileURLWithPath: target), withItemAt: URL(fileURLWithPath: part))
+            } catch {
+                try? fm.removeItem(atPath: part)
+                throw error
+            }
+        } else {
+            try fm.moveItem(atPath: part, toPath: target)
+        }
         let written = ((try? fm.attributesOfItem(atPath: target)[.size]) as? NSNumber)?.int64Value ?? 0
         reporter.progress.processedFiles = 1
         reporter.progress.processedBytes = max(reporter.progress.totalBytes, written)

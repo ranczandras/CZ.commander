@@ -208,22 +208,27 @@ public enum TransferEngine {
         var tops: [Top] = []
         var created: [String] = []
         // A folder cannot go into itself or one of its own subfolders (it would copy forever).
+        // Compared by file identity (device + inode), not by spelling: on a case-insensitive volume or
+        // through a symlinked folder the same folder can be written in several ways.
         let destStd = (destDir as NSString).standardizingPath + "/"
-        if let inside = sources.first(where: { destStd.hasPrefix(($0 as NSString).standardizingPath + "/") }) {
+        if let inside = sources.first(where: {
+            destStd.hasPrefix(($0 as NSString).standardizingPath + "/") || (isDirectory($0) && isInside(destDir, folder: $0))
+        }) {
             throw NSError(domain: "CZCommander", code: 22, userInfo: [NSLocalizedDescriptionKey:
                 "\"\((inside as NSString).lastPathComponent)\" cannot be copied or moved into itself."])
         }
         for src in sources {
             let name = FileSystemEngine.transformFileName((src as NSString).lastPathComponent, withMask: options.targetMask)
             var dst = (destDir as NSString).appendingPathComponent(name)
-            if (src as NSString).standardizingPath == (dst as NSString).standardizingPath {
+            if (src as NSString).standardizingPath == (dst as NSString).standardizingPath
+                || (isSameItem(src, dst) && src.precomposedStringWithCanonicalMapping == dst.precomposedStringWithCanonicalMapping) {
                 if isMove { created.append(dst); continue }
                 dst = FileSystemEngine.uniqueFilePath(for: dst)
             }
             // Same-volume move = rename, except a folder onto an existing folder: that is merged
             // (like a copy), never replaced, so files only in the target stay.
             var rename = isMove && device(of: src) == destDevice && destDevice != nil
-            if rename && isDirectory(src) && isDirectory(dst) { rename = false }
+            if rename && isDirectory(src) && isDirectory(dst) && !isSameItem(src, dst) { rename = false }
             tops.append(Top(src: src, dst: dst, rename: rename))
         }
 
@@ -312,16 +317,31 @@ public enum TransferEngine {
         reporter.progress.currentSourcePath = src
         reporter.progress.currentDestinationPath = dst
         reporter.emit()
-        guard let target = try resolveConflict(src: src, dst: dst, policy: options.overwritePolicy, mergeDirectories: false,
-                                               control: reporterControl) else {
+        // Only the spelling changes (letter case on a case-insensitive volume, Unicode form): the
+        // "existing target" is the source itself. rename(2) handles that; the conflict logic would
+        // delete the source.
+        if isSameItem(src, dst) {
+            if Darwin.rename(src, dst) != 0 { throw posixError(errno, "Renaming \((src as NSString).lastPathComponent) failed") }
+            reporter.progress.processedFiles += 1
+            reporter.emit()
+            return dst
+        }
+        guard let resolved = try resolveConflict(src: src, dst: dst, policy: options.overwritePolicy, mergeDirectories: false,
+                                                 control: reporterControl) else {
             reporter.progress.processedFiles += 1
             reporter.progress.skippedFiles += 1
             return nil
         }
-        try FileManager.default.moveItem(atPath: src, toPath: target)
+        do {
+            try FileManager.default.moveItem(atPath: src, toPath: resolved.path)
+        } catch {
+            resolved.restore()
+            throw error
+        }
+        resolved.commit()
         reporter.progress.processedFiles += 1
         reporter.emit()
-        return target
+        return resolved.path
     }
 
     // MARK: Copy
@@ -349,8 +369,11 @@ public enum TransferEngine {
         }
         let isDir = (st.st_mode & S_IFMT) == S_IFDIR
 
-        guard let target = try resolveConflict(src: src, dst: dst, policy: options.overwritePolicy, mergeDirectories: isDir,
-                                               control: control) else {
+        // Copying onto the very same item (same folder reached through another spelling): make a copy
+        // next to it instead of "overwriting" the source with itself.
+        let wanted = isSameItem(src, dst) ? FileSystemEngine.uniqueFilePath(for: dst) : dst
+        guard let resolved = try resolveConflict(src: src, dst: wanted, policy: options.overwritePolicy, mergeDirectories: isDir,
+                                                 control: control) else {
             // Skipped: count its bytes as done so the total still reaches 100%.
             if isDir {
                 let skipped = Int64(FileSystemEngine.calculateDirectorySize(at: src))
@@ -363,9 +386,10 @@ public enum TransferEngine {
             return nil
         }
 
+        let target = resolved.path
         if isDir {
             let fm = FileManager.default
-            if !fm.fileExists(atPath: target) {
+            if !isDirectory(target) {
                 try fm.createDirectory(atPath: target, withIntermediateDirectories: false)
             }
             // An unreadable folder is an error, never an "empty" copy (a move would then delete it).
@@ -381,21 +405,53 @@ public enum TransferEngine {
             return target
         }
 
-        try copyFile(src: src, dst: target, size: Int64(st.st_size), options: options, control: control, reporter: reporter)
+        do {
+            try copyFile(src: src, dst: target, size: Int64(st.st_size), options: options, control: control, reporter: reporter)
+        } catch {
+            resolved.restore()   // the replaced target comes back when the copy failed or was cancelled
+            throw error
+        }
+        resolved.commit()
         if isMove { ledger.files.append(src) }
         return target
+    }
+
+    /// Where an item goes. When an existing file is overwritten it is first moved aside to `backup`
+    /// and deleted only after the new copy is complete (`commit`); a failed or cancelled copy puts it
+    /// back (`restore`), so "Overwrite" never loses both versions.
+    struct ResolvedTarget {
+        let path: String
+        var backup: String? = nil
+
+        func commit() {
+            if let backup { try? FileSystemEngine.removeExistingUnlockingIfNeeded(atPath: backup) }
+        }
+
+        func restore() {
+            guard let backup else { return }
+            var st = stat()
+            if lstat(path, &st) == 0 { return }  // something is there: leave both alone
+            _ = Darwin.rename(backup, path)
+        }
     }
 
     /// Applies the overwrite policy (asking the user for `.ask`) when `dst` exists. Returns where
     /// to write, or nil to skip. Folders onto folders merge (their files are checked one by one).
     static func resolveConflict(src: String, dst: String, policy: OverwritePolicy, mergeDirectories: Bool,
-                                control: TransferControl? = nil) throws -> String? {
+                                control: TransferControl? = nil) throws -> ResolvedTarget? {
         var dstStat = stat()
-        guard lstat(dst, &dstStat) == 0 else { return dst }
+        guard lstat(dst, &dstStat) == 0 else { return ResolvedTarget(path: dst) }
         let dstIsDir = (dstStat.st_mode & S_IFMT) == S_IFDIR
-        if mergeDirectories && dstIsDir { return dst }
+        if mergeDirectories && dstIsDir { return ResolvedTarget(path: dst) }
         var srcStat = stat()
         let hasSrc = lstat(src, &srcStat) == 0
+        let srcIsDir = hasSrc && (srcStat.st_mode & S_IFMT) == S_IFDIR
+        // A file and a folder of the same name (either way round) are never "overwritten": that
+        // would delete a whole folder tree, or a file, through a size / date rule. The item is
+        // stored under a new name instead.
+        if dstIsDir != srcIsDir {
+            return ResolvedTarget(path: FileSystemEngine.uniqueFilePath(for: dst))
+        }
         let conflict = TransferConflict(
             sourceName: (src as NSString).lastPathComponent, sourcePath: src,
             sourceSize: hasSrc ? Int64(srcStat.st_size) : nil,
@@ -409,14 +465,48 @@ public enum TransferEngine {
         case .cancel:
             throw TransferCancelledError()
         case .renameCopy:
-            return FileSystemEngine.uniqueFilePath(for: dst)
+            return ResolvedTarget(path: FileSystemEngine.uniqueFilePath(for: dst))
         case .renameExisting:
             try FileManager.default.moveItem(atPath: dst, toPath: FileSystemEngine.uniqueFilePath(for: dst))
-            return dst
+            return ResolvedTarget(path: dst)
         case .overwrite:
+            // Keep the old file until the new one is complete.
+            let dir = (dst as NSString).deletingLastPathComponent
+            let backup = (dir as NSString).appendingPathComponent(".czbackup-\(UUID().uuidString)-" + (dst as NSString).lastPathComponent)
+            lchflags(dst, 0)
+            if Darwin.rename(dst, backup) == 0 {
+                return ResolvedTarget(path: dst, backup: backup)
+            }
             try FileSystemEngine.removeExistingUnlockingIfNeeded(atPath: dst)
-            return dst
+            return ResolvedTarget(path: dst)
         }
+    }
+
+    /// Same file system object (device + inode), whatever the spelling of the two paths.
+    static func isSameItem(_ a: String, _ b: String) -> Bool {
+        var sa = stat(), sb = stat()
+        guard lstat(a, &sa) == 0, lstat(b, &sb) == 0 else { return false }
+        return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino
+    }
+
+    /// True when `path` is `folder` or lies somewhere below it (checked by identity, walking up).
+    static func isInside(_ path: String, folder: String) -> Bool {
+        var fs = stat()
+        guard stat(folder, &fs) == 0 else { return false }
+        var current = (path as NSString).standardizingPath
+        for _ in 0..<512 {
+            var cs = stat()
+            if stat(current, &cs) == 0, cs.st_dev == fs.st_dev, cs.st_ino == fs.st_ino { return true }
+            let parent = (current as NSString).deletingLastPathComponent
+            if parent == current || parent.isEmpty { return false }
+            current = parent
+        }
+        return false
+    }
+
+    static func posixError(_ code: Int32, _ message: String) -> NSError {
+        NSError(domain: NSPOSIXErrorDomain, code: Int(code),
+                userInfo: [NSLocalizedDescriptionKey: "\(message): \(String(cString: strerror(code)))"])
     }
 
     /// Box handed to the C callback of copyfile.
@@ -477,7 +567,8 @@ public enum TransferEngine {
         let rc = withExtendedLifetime(context) { copyfile(src, dst, state, flags) }
         if rc != 0 {
             let err = errno
-            unlink(dst)  // never leave a half-written file behind
+            // Never leave a half-written file behind; EEXIST means the file there is not ours.
+            if err != EEXIST { unlink(dst) }
             if context.cancelled || (control?.isCancelled ?? false) { throw TransferCancelledError() }
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(err),
                           userInfo: [NSLocalizedDescriptionKey: "Copying \((src as NSString).lastPathComponent) failed: \(String(cString: strerror(err)))"])
@@ -491,7 +582,17 @@ public enum TransferEngine {
             if lstat(dst, &checkSt) == 0, (checkSt.st_mode & S_IFMT) == S_IFREG {
                 reporter.progress.currentFileName = "Verifying " + (src as NSString).lastPathComponent
                 reporter.emit(force: true)
-                if try ChecksumEngine.crc32(ofFileAt: src) != ChecksumEngine.crc32(ofFileAt: dst) {
+                let goOn = { control.map { $0.checkpoint() } ?? true }
+                let srcCRC: UInt32, dstCRC: UInt32
+                do {
+                    srcCRC = try ChecksumEngine.crc32Value(ofFileAt: src, shouldContinue: goOn)
+                    dstCRC = try ChecksumEngine.crc32Value(ofFileAt: dst, shouldContinue: goOn)
+                } catch {
+                    unlink(dst)
+                    throw error
+                }
+                if srcCRC != dstCRC {
+                    unlink(dst)
                     throw NSError(domain: "CZCommander.Verify", code: 500,
                                   userInfo: [NSLocalizedDescriptionKey: "CRC32 verification failed for \((src as NSString).lastPathComponent)"])
                 }

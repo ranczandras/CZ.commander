@@ -14,7 +14,11 @@ public final class DropboxPanelCache {
     }
 
     private var listings: [String: Listing] = [:]
-    private var loading: Set<String> = []
+    /// Folders being fetched, with every panel waiting for them (all of them redraw when it arrives).
+    private var loading: [String: [@MainActor () -> Void]] = [:]
+    /// Bumped by invalidate: a fetch that started before is outdated and is not cached.
+    private var generation = 0
+    private var failed: [String: String] = [:]
     /// fullPath -> entry, so transfers know sizes and kinds of the items shown.
     private var entriesByPath: [String: DropboxEntry] = [:]
 
@@ -41,17 +45,24 @@ public final class DropboxPanelCache {
         pendingSelection.removeValue(forKey: ObjectIdentifier(panel))
     }
 
-    public func invalidate(_ location: DropboxLocation) { listings[location.token] = nil }
-    public func invalidateAll() { listings.removeAll() }
+    public func invalidate(_ location: DropboxLocation) { listings[location.token] = nil; generation += 1 }
+    public func invalidateAll() { listings.removeAll(); generation += 1 }
 
     /// Items for the panel, or nil while loading (a fetch is started; `onLoaded` redraws).
     func items(for location: DropboxLocation, onLoaded: @escaping @MainActor () -> Void) -> (items: [FileItem]?, error: String?) {
         if let listing = listings[location.token] {
             return (listing.entries.map { $0.fileItem() }, listing.error)
         }
-        if !loading.contains(location.token) {
-            loading.insert(location.token)
+        // A failed listing is shown once (with its error), then fetched again on the next reload.
+        if let message = failed.removeValue(forKey: location.token) {
+            return ([], message)
+        }
+        if loading[location.token] != nil {
+            loading[location.token]?.append(onLoaded)
+        } else {
+            loading[location.token] = [onLoaded]
             let token = location.token
+            let startedGeneration = generation
             Task.detached(priority: .userInitiated) {
                 var entries: [DropboxEntry] = []
                 var message: String?
@@ -64,10 +75,16 @@ public final class DropboxPanelCache {
                 let err = message
                 await MainActor.run {
                     let cache = DropboxPanelCache.shared
-                    cache.loading.remove(token)
-                    cache.listings[token] = Listing(entries: result, error: err, fetchedAt: Date())
+                    let waiting = cache.loading.removeValue(forKey: token) ?? []
+                    // Errors are not cached (the next visit tries again), nor are listings that
+                    // were started before a change invalidated them: the waiters reload and fetch anew.
+                    if err == nil && cache.generation == startedGeneration {
+                        cache.listings[token] = Listing(entries: result, error: nil, fetchedAt: Date())
+                    } else if err != nil && cache.generation == startedGeneration {
+                        cache.failed[token] = err
+                    }
                     for e in result { cache.entriesByPath[e.location.fullPath] = e }
-                    onLoaded()
+                    for callback in waiting { callback() }
                 }
             }
         }
@@ -76,6 +93,23 @@ public final class DropboxPanelCache {
 }
 
 extension PanelController {
+    /// Leaves Dropbox: back to the local folder the panel came from (the home folder when that is
+    /// gone). Works also when signed out (unlike going up, which needs Dropbox to list the parent).
+    public func leaveDropbox() {
+        guard case .dropbox(_, let origin) = activeTab.vfsMode else { return }
+        var isDir: ObjCBool = false
+        let target = FileManager.default.fileExists(atPath: origin, isDirectory: &isDir) && isDir.boolValue
+            ? origin : NSHomeDirectory()
+        activeTab.currentPath = target
+        activeTab.vfsMode = .localDirectory(path: target)
+        clearSelection()
+        activeTab.quickFilter = ""
+        isQuickFilterVisible = false
+        cursorItemID = nil
+        cursorIndex = 0
+        reload()
+    }
+
     /// The Dropbox place shown, if this panel is in Dropbox.
     public var dropboxLocation: DropboxLocation? {
         if case .dropbox(let loc, _) = activeTab.vfsMode { return loc }

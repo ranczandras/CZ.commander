@@ -278,6 +278,10 @@ public struct InternalEditorSheetView: View {
     @State private var findText: String = ""
     @State private var replaceText: String = ""
     @State private var statusMessage: String = ""
+    /// The file could not be read: saving would replace it with an empty or partial text.
+    @State private var loadFailed = false
+    /// Set after the first successful save of a new file (later saves may replace it).
+    @State private var savedOnce = false
     private func dismiss() { CommanderDialog.close(viewModel) }
 
 
@@ -364,16 +368,45 @@ public struct InternalEditorSheetView: View {
         .frame(minWidth: 860, minHeight: 580)
         .onAppear {
             if !isNewFile, FileManager.default.fileExists(atPath: targetFilePath) {
-                if let data = try? Data(contentsOf: URL(fileURLWithPath: targetFilePath)) {
-                    textContent = ListerEngine.decodeText(data: data, encoding: encoding)
+                guard let data = try? Data(contentsOf: URL(fileURLWithPath: targetFilePath)) else {
+                    loadFailed = true
+                    statusMessage = "Cannot read this file; saving is disabled."
+                    return
+                }
+                // Keep the file's own encoding, so saving writes the same bytes for unchanged text
+                // (decoding with one encoding and saving with another would corrupt accents).
+                // UTF-16 only with a byte order mark: without one almost any even-length data
+                // "decodes" as UTF-16 (a Latin-2 file would turn into CJK characters).
+                let hasBOM = data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF])
+                let candidates: [TextEncodingOption] = hasBOM ? [.utf16] : [.utf8, .windows1250, .isoLatin1]
+                if let found = candidates.first(where: { String(data: data, encoding: $0.stringEncoding) != nil }),
+                   let text = String(data: data, encoding: found.stringEncoding) {
+                    encoding = found
+                    textContent = text
+                } else {
+                    loadFailed = true
+                    statusMessage = "This file is not text; saving is disabled."
                 }
             }
         }
     }
 
     private func saveFile(closeAfter: Bool) {
+        if loadFailed {
+            statusMessage = "Not saved: the file could not be read, saving would replace its content."
+            return
+        }
+        if isNewFile && !savedOnce && FileManager.default.fileExists(atPath: targetFilePath) {
+            statusMessage = "Not saved: \((targetFilePath as NSString).lastPathComponent) already exists. Choose another name."
+            return
+        }
+        guard let data = textContent.data(using: encoding.stringEncoding) else {
+            statusMessage = "Not saved: the text contains characters that \(encoding.rawValue) cannot store."
+            return
+        }
         do {
-            try textContent.write(toFile: targetFilePath, atomically: true, encoding: encoding.stringEncoding)
+            try data.write(to: URL(fileURLWithPath: targetFilePath), options: .atomic)
+            savedOnce = true
             statusMessage = "Saved!"
             viewModel.leftPanel.reload()
             viewModel.rightPanel.reload()

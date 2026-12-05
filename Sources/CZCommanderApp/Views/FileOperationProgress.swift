@@ -276,19 +276,28 @@ final class FileOperationManager: ObservableObject {
                     try ArchiveEngine.unpackArchive(archivePath: archive, toDirectory: destination, specificEntries: entries,
                                                     password: password, control: control, progress: report)
                 case .dropboxDownload(let items, let destination, let deleteAfter, let openAfter):
+                    let transferOutcome = DropboxTransferOutcome()
                     let paths = try await DropboxTransfer.download(items, to: destination,
                                                                    options: FileOperationOptions(overwritePolicy: openAfter ? .overwriteAll : .ask),
-                                                                   control: control, progress: report)
+                                                                   control: control, outcome: transferOutcome, progress: report)
                     if deleteAfter {
-                        for item in items { try await DropboxClient.shared.delete(item.location) }
+                        // A move removes only what arrived completely: skipped files stay in Dropbox.
+                        for item in items where transferOutcome.isComplete(item.name) {
+                            try await DropboxClient.shared.delete(item.location)
+                        }
                     }
                     if openAfter, let first = paths.first {
                         await MainActor.run { _ = NSWorkspace.shared.open(URL(fileURLWithPath: first)) }
                     }
                 case .dropboxUpload(let paths, let destination, let options, let trashAfter):
-                    try await DropboxTransfer.upload(paths, to: destination, options: options, control: control, progress: report)
+                    let transferOutcome = DropboxTransferOutcome()
+                    try await DropboxTransfer.upload(paths, to: destination, options: options, control: control,
+                                                     outcome: transferOutcome, progress: report)
                     if trashAfter {
-                        for p in paths { try? FileManager.default.trashItem(at: URL(fileURLWithPath: p), resultingItemURL: nil) }
+                        // Only originals that were uploaded completely go to the Trash.
+                        for p in paths where transferOutcome.isComplete(p) {
+                            try FileManager.default.trashItem(at: URL(fileURLWithPath: p), resultingItemURL: nil)
+                        }
                     }
                 case .dropboxServer(let items, let destination, let isMove):
                     try await DropboxTransfer.copyWithinDropbox(items, to: destination, isMove: isMove, control: control, progress: report)

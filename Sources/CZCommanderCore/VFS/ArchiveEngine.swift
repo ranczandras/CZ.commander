@@ -220,7 +220,8 @@ public enum ArchiveEngine {
     public static func packFiles(
         sourcePaths: [String],
         toArchivePath archivePath: String,
-        options: PackOptions = PackOptions()
+        options: PackOptions = PackOptions(),
+        replaceExisting: Bool = false
     ) throws -> [String] {
         guard !sourcePaths.isEmpty else { return [] }
         let fm = FileManager.default
@@ -231,8 +232,9 @@ public enum ArchiveEngine {
             for src in sourcePaths {
                 let baseName = ((src as NSString).lastPathComponent as NSString).deletingPathExtension
                 var singleArchive = (targetDir as NSString).appendingPathComponent("\(baseName).\(options.format.fileExtension)")
-                // a.txt and a.md both want a.zip: the second must not replace the first.
-                if createdArchives.contains(singleArchive) {
+                // a.txt and a.md both want a.zip: the second must not replace the first (nor an
+                // archive that was there before).
+                if createdArchives.contains(where: { $0.lowercased() == singleArchive.lowercased() }) || fm.fileExists(atPath: singleArchive) {
                     singleArchive = FileSystemEngine.uniqueFilePath(for: singleArchive)
                 }
                 var singleOpt = options
@@ -244,22 +246,31 @@ public enum ArchiveEngine {
         }
 
         let destDir = (archivePath as NSString).deletingLastPathComponent
+        // "Move to archive" trashes the packed folders: the archive must not be inside one of them.
+        if options.moveToArchive, let holder = sourcePaths.first(where: {
+            (archivePath as NSString).standardizingPath.hasPrefix(($0 as NSString).standardizingPath + "/")
+        }) {
+            throw NSError(domain: "CZCommander.Archive", code: 3, userInfo: [NSLocalizedDescriptionKey:
+                "The archive would be inside \"\((holder as NSString).lastPathComponent)\", which is moved to the Trash after packing. Choose another place for the archive."])
+        }
         if !destDir.isEmpty && !fm.fileExists(atPath: destDir) {
             try fm.createDirectory(atPath: destDir, withIntermediateDirectories: true)
         }
 
         // Build next to the target under a temporary name; the old archive (if any) is replaced
         // only after the new one is complete, so a failed pack never loses it.
-        let finalArchivePath = archivePath
+        // An archive that is already there is never replaced by a new pack (it would lose its
+        // contents); the new one gets a free name. Repacking (adding files) replaces on purpose.
+        let finalArchivePath = replaceExisting ? archivePath : FileSystemEngine.uniqueFilePath(for: archivePath)
         let archivePath = (destDir as NSString).appendingPathComponent(".czpack-\(UUID().uuidString).\(options.format.fileExtension)")
         defer { try? fm.removeItem(atPath: archivePath) }
 
         let commonBaseDir = (sourcePaths[0] as NSString).deletingLastPathComponent
         let relativeNames = sourcePaths.map { path -> String in
             if path.hasPrefix(commonBaseDir + "/") {
-                return String(path.dropFirst(commonBaseDir.count + 1))
+                return safeToolArgument(String(path.dropFirst(commonBaseDir.count + 1)))
             }
-            return (path as NSString).lastPathComponent
+            return safeToolArgument((path as NSString).lastPathComponent)
         }
 
         switch options.format {
@@ -268,6 +279,9 @@ public enum ArchiveEngine {
             if options.recurseSubdirectories {
                 args.append("-r")
             }
+            // Symlinks are stored as links (like tar does), not as copies of what they point to:
+            // app bundles and frameworks stay intact and link loops cannot blow up the archive.
+            args.append("-y")
             if !options.includeParentPaths {
                 // Run from commonBaseDir so paths are relative to commonBaseDir
                 args.append(archivePath)
@@ -315,6 +329,11 @@ public enum ArchiveEngine {
         return [finalArchivePath]
     }
 
+    /// A name starting with "-" would be read as an option by zip / tar: "./-name" is the same file.
+    static func safeToolArgument(_ relativePath: String) -> String {
+        relativePath.hasPrefix("-") ? "./" + relativePath : relativePath
+    }
+
     // MARK: - Add Files to Existing Archive (F5 into open Archive)
 
     public static func addFilesToArchive(
@@ -326,13 +345,15 @@ public enum ArchiveEngine {
         let commonBaseDir = (sourcePaths[0] as NSString).deletingLastPathComponent
         let relativeNames = sourcePaths.map { (path: String) -> String in
             if path.hasPrefix(commonBaseDir + "/") {
-                return String(path.dropFirst(commonBaseDir.count + 1))
+                return safeToolArgument(String(path.dropFirst(commonBaseDir.count + 1)))
             }
-            return (path as NSString).lastPathComponent
+            return safeToolArgument((path as NSString).lastPathComponent)
         }
 
         if format == .zip {
-            var args = ["-r", "-u", archivePath]
+            // Not "-u" (update only newer): a source that looks older than the entry of the same
+            // name would be left out, and F6 would then trash it although it was never stored.
+            var args = ["-r", "-y", archivePath]
             args.append(contentsOf: relativeNames)
             _ = try runCommand(executable: "/usr/bin/zip", arguments: args, currentDirectory: commonBaseDir)
         } else if format == .tar {
@@ -344,12 +365,18 @@ public enum ArchiveEngine {
             let tempDir = (NSTemporaryDirectory() as NSString).appendingPathComponent("tc_repack_\(UUID().uuidString)")
             try FileManager.default.createDirectory(atPath: tempDir, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(atPath: tempDir) }
-            try unpackArchive(archivePath: archivePath, toDirectory: tempDir)
-            _ = try FileSystemEngine.copyOrMoveItems(sources: sourcePaths, toDestinationDirectory: tempDir, isMove: false)
+            // Unpacked exactly as stored: unpackArchive's "smart folder" rule would wrap the
+            // content in an extra folder and change the archive's structure on repack.
+            _ = try runCommand(executable: "/usr/bin/tar", arguments: ["-xf", archivePath, "-C", tempDir])
+            let options = FileOperationOptions(overwritePolicy: .overwriteAll)
+            _ = try FileSystemEngine.copyOrMoveItems(sources: sourcePaths, toDestinationDirectory: tempDir, isMove: false,
+                                                     options: options)
             let topItems = try FileManager.default.contentsOfDirectory(atPath: tempDir).map {
                 (tempDir as NSString).appendingPathComponent($0)
             }
-            _ = try packFiles(sourcePaths: topItems, toArchivePath: archivePath, options: PackOptions(format: format))
+            guard !topItems.isEmpty else { return }
+            _ = try packFiles(sourcePaths: topItems, toArchivePath: archivePath, options: PackOptions(format: format),
+                              replaceExisting: true)
         }
     }
 
@@ -567,11 +594,32 @@ public enum ArchiveEngine {
         archivePath: String,
         internalPath: String
     ) throws -> String {
+        removeStalePreviewFolders()
         let tempRoot = (NSTemporaryDirectory() as NSString).appendingPathComponent("tc_preview_\(UUID().uuidString)")
         try FileManager.default.createDirectory(atPath: tempRoot, withIntermediateDirectories: true)
-        try unpackArchive(archivePath: archivePath, toDirectory: tempRoot, specificEntries: [internalPath])
+        do {
+            try unpackArchive(archivePath: archivePath, toDirectory: tempRoot, specificEntries: [internalPath])
+        } catch {
+            try? FileManager.default.removeItem(atPath: tempRoot)
+            throw error
+        }
         let cleanRel = internalPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         return (tempRoot as NSString).appendingPathComponent(cleanRel)
+    }
+
+    /// Preview copies (F3 / F4 / Enter inside an archive) are kept while they may still be open;
+    /// those older than a day are removed so the temporary folder does not grow forever.
+    static func removeStalePreviewFolders() {
+        let fm = FileManager.default
+        let tmp = NSTemporaryDirectory()
+        guard let names = try? fm.contentsOfDirectory(atPath: tmp) else { return }
+        let cutoff = Date().addingTimeInterval(-24 * 3600)
+        for name in names where name.hasPrefix("tc_preview_") {
+            let path = (tmp as NSString).appendingPathComponent(name)
+            if let date = (try? fm.attributesOfItem(atPath: path))?[.modificationDate] as? Date, date < cutoff {
+                try? fm.removeItem(atPath: path)
+            }
+        }
     }
 
     // MARK: - Delete Entries Inside Archive (F8 inside Archive)
@@ -583,8 +631,20 @@ public enum ArchiveEngine {
         guard !internalPaths.isEmpty else { return }
         let format = ArchiveFormat.detect(fromPath: archivePath)
         if format == .zip {
-            var args = ["-d", archivePath]
-            args.append(contentsOf: internalPaths)
+            // Exact entry names (-nw: no wildcards, so "[1].txt" or "a*b" match only themselves);
+            // a folder takes everything below it with it.
+            let all = (try? listEntryNames(archivePath: archivePath)) ?? []
+            var names: [String] = []
+            for raw in internalPaths {
+                let p = raw.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                let matches = all.filter { n in
+                    let t = n.hasSuffix("/") ? String(n.dropLast()) : n
+                    return t == p || t.hasPrefix(p + "/")
+                }
+                names.append(contentsOf: matches.isEmpty ? [raw] : matches)
+            }
+            var args = ["-d", "-nw", archivePath]
+            args.append(contentsOf: names)
             _ = try runCommand(executable: "/usr/bin/zip", arguments: args)
         } else {
             throw NSError(

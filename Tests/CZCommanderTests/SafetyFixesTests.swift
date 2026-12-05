@@ -99,4 +99,53 @@ final class SafetyFixesTests: XCTestCase {
         XCTAssertThrowsError(try DirectorySyncEngine.replaceByCopy(from: root + "/nope.txt", to: root + "/target.txt"))
         XCTAssertEqual(try String(contentsOfFile: root + "/target.txt", encoding: .utf8), "keep me")
     }
+
+    // MARK: Audit fixes (Dec 2026)
+
+    func testFileNeverOverwritesFolderOfSameName() throws {
+        write("src/data", "file")
+        write("dst/data/inner.txt", "precious")
+        try TransferEngine.copyOrMove(sources: [root + "/src/data"], to: root + "/dst", isMove: false,
+                                      options: FileOperationOptions(overwritePolicy: .overwriteAll))
+        XCTAssertEqual(try String(contentsOfFile: root + "/dst/data/inner.txt", encoding: .utf8), "precious")
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: root + "/dst").filter { $0.hasPrefix("data") }.count, 2)
+    }
+
+    func testOverwriteLeavesNoBackupBehind() throws {
+        write("src/a.txt", "new")
+        write("dst/a.txt", "old")
+        try TransferEngine.copyOrMove(sources: [root + "/src/a.txt"], to: root + "/dst", isMove: false,
+                                      options: FileOperationOptions(overwritePolicy: .overwriteAll))
+        XCTAssertEqual(try String(contentsOfFile: root + "/dst/a.txt", encoding: .utf8), "new")
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: root + "/dst"), ["a.txt"])
+    }
+
+    func testPackNeverReplacesExistingArchive() throws {
+        write("one.txt", "1")
+        write("two.txt", "2")
+        let archive = root + "/out.zip"
+        _ = try ArchiveEngine.packFiles(sourcePaths: [root + "/one.txt"], toArchivePath: archive, options: PackOptions(format: .zip))
+        let before = try Data(contentsOf: URL(fileURLWithPath: archive))
+        let made = try ArchiveEngine.packFiles(sourcePaths: [root + "/two.txt"], toArchivePath: archive, options: PackOptions(format: .zip))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: archive)), before)
+        XCTAssertEqual(made.count, 1)
+        XCTAssertNotEqual(made.first, archive)
+    }
+
+    func testStreamingChecksumsMatchKnownValues() throws {
+        write("abc.txt", "abc")
+        let path = root + "/abc.txt"
+        XCTAssertEqual(try ChecksumEngine.computeChecksum(ofFileAt: path, kind: .crc32), "352441c2")
+        XCTAssertEqual(try ChecksumEngine.computeChecksum(ofFileAt: path, kind: .md5), "900150983cd24fb0d6963f7d28e17f72")
+        XCTAssertEqual(try ChecksumEngine.computeChecksum(ofFileAt: path, kind: .sha256),
+                       "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    }
+
+    func testSyncDoesNotDeleteWhenLeftIsUnreadable() {
+        write("right/file.txt")
+        var options = SyncOptions()
+        options.asymmetric = true
+        let entries = DirectorySyncEngine.compareDirectories(leftRoot: root + "/missing", rightRoot: root + "/right", options: options)
+        XCTAssertFalse(entries.contains { $0.direction == .deleteRight })
+    }
 }

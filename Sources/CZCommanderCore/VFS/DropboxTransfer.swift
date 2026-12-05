@@ -5,6 +5,26 @@ import Foundation
 // request, and skip files that are already complete (same size), so a cancelled or broken
 // download of a huge shared folder continues where it stopped. Uploads go in 8 MB chunks.
 
+/// Which top-level items of a transfer were not transferred completely (a file skipped at a
+/// "File exists" question, or something that cannot be uploaded such as a symlink). A move
+/// deletes only the originals of complete items.
+public final class DropboxTransferOutcome: @unchecked Sendable {
+    private let lock = NSLock()
+    private var incomplete = Set<String>()
+
+    public init() {}
+
+    func markIncomplete(_ key: String) {
+        lock.lock(); incomplete.insert(key); lock.unlock()
+    }
+
+    /// `key` is the item name for downloads and the local path for uploads.
+    public func isComplete(_ key: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return !incomplete.contains(key)
+    }
+}
+
 public enum DropboxTransfer {
     static let chunkSize = 8 * 1024 * 1024
     /// Files transferred at the same time (well within Dropbox's limits).
@@ -15,6 +35,13 @@ public enum DropboxTransfer {
         let relativePath: String
         let size: Int64
         let modified: Date?
+        var contentHash: String? = nil
+
+        /// Identifies this version of the remote file: a part file of another version must not be
+        /// continued (the result would mix two versions).
+        var versionKey: String {
+            contentHash ?? "\(size)-\(Int64((modified ?? .distantPast).timeIntervalSince1970))"
+        }
     }
 
     // MARK: Download
@@ -27,6 +54,7 @@ public enum DropboxTransfer {
         options: FileOperationOptions = FileOperationOptions(overwritePolicy: .ask),
         client: DropboxClient = .shared,
         control: TransferControl? = nil,
+        outcome: DropboxTransferOutcome? = nil,
         progress: ((FileOperationProgress) -> Void)? = nil
     ) async throws -> [String] {
         let fm = FileManager.default
@@ -53,14 +81,16 @@ public enum DropboxTransfer {
                             folders.append(childRel)
                             queue.append((e.location, childRel))
                         } else {
-                            files.append(RemoteFile(location: e.location, relativePath: childRel, size: e.size, modified: e.modified))
+                            files.append(RemoteFile(location: e.location, relativePath: childRel, size: e.size, modified: e.modified,
+                                                    contentHash: e.contentHash))
                             reporter.progress.totalFiles += 1
                             reporter.progress.totalBytes += e.size
                         }
                     }
                 }
             } else {
-                files.append(RemoteFile(location: item.location, relativePath: item.name, size: item.size, modified: item.modified))
+                files.append(RemoteFile(location: item.location, relativePath: item.name, size: item.size, modified: item.modified,
+                                    contentHash: item.contentHash))
                 reporter.progress.totalFiles += 1
                 reporter.progress.totalBytes += item.size
             }
@@ -92,6 +122,8 @@ public enum DropboxTransfer {
                         throw TransferCancelledError()
                     case .skip:
                         parallel.skip(size: file.size)
+                        let top = file.relativePath.split(separator: "/", maxSplits: 1).first.map(String.init) ?? file.relativePath
+                        outcome?.markIncomplete(top)
                         continue
                     case .renameCopy:
                         target = FileSystemEngine.uniqueFilePath(for: target)
@@ -136,6 +168,13 @@ public enum DropboxTransfer {
                              control: TransferControl?, onBytes: @escaping @Sendable (Int64) -> Void) async throws {
         let fm = FileManager.default
         let part = target + ".czpart"
+        // Which remote version the part file holds; written before the first byte arrives.
+        let versionFile = target + ".czpart-version"
+        let savedVersion = try? String(contentsOfFile: versionFile, encoding: .utf8)
+        if savedVersion != file.versionKey {
+            try? fm.removeItem(atPath: part)
+            try? file.versionKey.write(toFile: versionFile, atomically: true, encoding: .utf8)
+        }
         var attempt = 0
         while true {
             var offset = (try? fm.attributesOfItem(atPath: part)[.size] as? NSNumber)?.int64Value ?? 0
@@ -180,6 +219,7 @@ public enum DropboxTransfer {
         } else {
             try fm.moveItem(atPath: part, toPath: target)
         }
+        try? fm.removeItem(atPath: versionFile)
         if let modified = file.modified {
             try? fm.setAttributes([.modificationDate: modified], ofItemAtPath: target)
         }
@@ -195,6 +235,7 @@ public enum DropboxTransfer {
         options: FileOperationOptions = FileOperationOptions(),
         client: DropboxClient = .shared,
         control: TransferControl? = nil,
+        outcome: DropboxTransferOutcome? = nil,
         progress: ((FileOperationProgress) -> Void)? = nil
     ) async throws {
         guard destination.supportsWrite else { throw DropboxError("This Dropbox place is read-only.") }
@@ -203,33 +244,36 @@ public enum DropboxTransfer {
         reporter.progress.isScanning = true
 
         var folders: [DropboxLocation] = []
-        var files: [(local: String, remote: DropboxLocation, size: Int64)] = []
+        var files: [(local: String, remote: DropboxLocation, size: Int64, top: String)] = []
         for top in localPaths {
             let name = (top as NSString).lastPathComponent
             var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: top, isDirectory: &isDir) else { continue }
+            guard fm.fileExists(atPath: top, isDirectory: &isDir) else { outcome?.markIncomplete(top); continue }
             let remoteTop = destination.appending(name)
             if isDir.boolValue {
                 folders.append(remoteTop)
-                guard let e = fm.enumerator(atPath: top) else { continue }
+                guard let e = fm.enumerator(atPath: top) else { outcome?.markIncomplete(top); continue }
                 while let rel = e.nextObject() as? String {
                     let local = (top as NSString).appendingPathComponent(rel)
                     var remote = remoteTop
                     for part in rel.split(separator: "/") { remote = remote.appending(String(part)) }
                     var st = stat()
-                    guard lstat(local, &st) == 0 else { continue }
+                    guard lstat(local, &st) == 0 else { outcome?.markIncomplete(top); continue }
                     if (st.st_mode & S_IFMT) == S_IFDIR {
                         folders.append(remote)
                     } else if (st.st_mode & S_IFMT) == S_IFREG {
                         if (local as NSString).lastPathComponent == ".DS_Store" { continue }
-                        files.append((local, remote, Int64(st.st_size)))
+                        files.append((local, remote, Int64(st.st_size), top))
                         reporter.progress.totalFiles += 1
                         reporter.progress.totalBytes += Int64(st.st_size)
+                    } else {
+                        // Symlinks and special files are not uploaded: the folder is not complete.
+                        outcome?.markIncomplete(top)
                     }
                 }
             } else {
                 let size = ((try? fm.attributesOfItem(atPath: top)[.size]) as? NSNumber)?.int64Value ?? 0
-                files.append((top, remoteTop, size))
+                files.append((top, remoteTop, size, top))
                 reporter.progress.totalFiles += 1
                 reporter.progress.totalBytes += size
             }
@@ -278,6 +322,7 @@ public enum DropboxTransfer {
                         throw TransferCancelledError()
                     case .skip:
                         parallel.skip(size: file.size)
+                        outcome?.markIncomplete(file.top)
                         continue
                     case .renameCopy, .renameExisting:
                         autorename = true

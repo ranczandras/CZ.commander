@@ -247,6 +247,7 @@ public struct PackFilesSheetView: View {
     @State private var moveToArchive: Bool = false
     @State private var separateArchivePerItem: Bool = false
     @State private var errorMessage: String? = nil
+    @State private var isPacking = false
     private func dismiss() { CommanderDialog.close(viewModel) }
 
 
@@ -303,29 +304,39 @@ public struct PackFilesSheetView: View {
                 Spacer()
                 Button("Cancel") { dismiss() }
                     .keyboardShortcut(.cancelAction)
+                if isPacking { ProgressView().controlSize(.small) }
                 Button("Pack (OK)") {
-                    do {
-                        let opts = PackOptions(
-                            format: format,
-                            compressionLevel: Int(compressionLevel),
-                            includeParentPaths: includeParentPaths,
-                            recurseSubdirectories: recurseSubdirectories,
-                            moveToArchive: moveToArchive,
-                            separateArchivePerItem: separateArchivePerItem
-                        )
-                        _ = try ArchiveEngine.packFiles(
-                            sourcePaths: sources.map { $0.fullPath },
-                            toArchivePath: archivePath,
-                            options: opts
-                        )
-                        viewModel.leftPanel.reload()
-                        viewModel.rightPanel.reload()
-                        dismiss()
-                    } catch {
-                        errorMessage = error.localizedDescription
+                    let opts = PackOptions(
+                        format: format,
+                        compressionLevel: Int(compressionLevel),
+                        includeParentPaths: includeParentPaths,
+                        recurseSubdirectories: recurseSubdirectories,
+                        moveToArchive: moveToArchive,
+                        separateArchivePerItem: separateArchivePerItem
+                    )
+                    let paths = sources.map { $0.fullPath }
+                    let target = archivePath
+                    isPacking = true
+                    errorMessage = nil
+                    // zip / tar run in the background: big folders must not freeze the window.
+                    Task.detached(priority: .userInitiated) {
+                        var failure: String?
+                        do {
+                            _ = try ArchiveEngine.packFiles(sourcePaths: paths, toArchivePath: target, options: opts)
+                        } catch {
+                            failure = error.localizedDescription
+                        }
+                        let message = failure
+                        await MainActor.run {
+                            isPacking = false
+                            viewModel.leftPanel.reload()
+                            viewModel.rightPanel.reload()
+                            if let message { errorMessage = message } else { dismiss() }
+                        }
                     }
                 }
                 .keyboardShortcut(.defaultAction)
+                .disabled(isPacking)
             }
         }
         .padding(20)

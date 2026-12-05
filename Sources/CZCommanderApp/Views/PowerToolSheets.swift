@@ -436,7 +436,26 @@ public struct SynchronizeDirectoriesSheetView: View {
     @State private var showDuplicates: Bool = true
     @State private var showSingles: Bool = true
     @State private var statusBanner: String = ""
+    /// Paths and options the shown entries were computed for: Synchronize needs a fresh Compare
+    /// after any of them changed (old relative paths must not be applied to new folders).
+    @State private var comparedKey: String = ""
+    @State private var awaitingConfirmation = false
+    @State private var isSyncing = false
     private func dismiss() { CommanderDialog.close(viewModel) }
+
+    private var currentKey: String {
+        [leftPath, rightPath, options.fileMask, "\(options.includeSubdirs)", "\(options.compareByContent)",
+         "\(options.ignoreDate)", "\(options.asymmetric)"].joined(separator: "\u{1}")
+    }
+
+    private var planSummary: String {
+        let lr = entries.filter { $0.direction == .copyLeftToRight }.count
+        let rl = entries.filter { $0.direction == .copyRightToLeft }.count
+        let del = entries.filter { $0.direction == .deleteRight }.count
+        var text = "Copy \(lr) file(s) to the right, \(rl) to the left"
+        if del > 0 { text += ", move \(del) file(s) on the right to the Trash" }
+        return text
+    }
 
 
     public init(viewModel: CommanderViewModel, leftPath: String, rightPath: String) {
@@ -544,18 +563,43 @@ public struct SynchronizeDirectoriesSheetView: View {
                 Spacer()
                 Button("Close") { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                Button("Synchronize...") {
-                    do {
-                        let res = try DirectorySyncEngine.executeSync(entries: entries, leftRoot: leftPath, rightRoot: rightPath)
-                        statusBanner = "Sync complete: -> \(res.copiedLeftToRight), <- \(res.copiedRightToLeft), deleted: \(res.deletedFromRight)"
+                if isSyncing { ProgressView().controlSize(.small) }
+                Button(awaitingConfirmation ? "Confirm Synchronize" : "Synchronize...") {
+                    guard comparedKey == currentKey else {
+                        awaitingConfirmation = false
                         runCompare()
-                        viewModel.leftPanel.reload()
-                        viewModel.rightPanel.reload()
-                    } catch {
-                        statusBanner = error.localizedDescription
+                        statusBanner = "Folders or options changed: compared again. Check the list, then Synchronize."
+                        return
+                    }
+                    // First press shows what will happen, the second one does it.
+                    guard awaitingConfirmation else {
+                        awaitingConfirmation = true
+                        statusBanner = planSummary + ". Press Confirm Synchronize to start."
+                        return
+                    }
+                    awaitingConfirmation = false
+                    isSyncing = true
+                    let work = entries, left = leftPath, right = rightPath
+                    Task.detached(priority: .userInitiated) {
+                        var banner: String
+                        do {
+                            let res = try DirectorySyncEngine.executeSync(entries: work, leftRoot: left, rightRoot: right)
+                            banner = "Sync complete: -> \(res.copiedLeftToRight), <- \(res.copiedRightToLeft), to Trash: \(res.deletedFromRight)"
+                        } catch {
+                            banner = error.localizedDescription
+                        }
+                        let message = banner
+                        await MainActor.run {
+                            isSyncing = false
+                            runCompare()
+                            statusBanner = message
+                            viewModel.leftPanel.reload()
+                            viewModel.rightPanel.reload()
+                        }
                     }
                 }
                 .keyboardShortcut(.defaultAction)
+                .disabled(isSyncing)
             }
         }
         .padding(18)
@@ -567,14 +611,18 @@ public struct SynchronizeDirectoriesSheetView: View {
 
     private func runCompare() {
         entries = DirectorySyncEngine.compareDirectories(leftRoot: leftPath, rightRoot: rightPath, options: options)
+        comparedKey = currentKey
+        awaitingConfirmation = false
         let lr = entries.filter { $0.direction == .copyLeftToRight }.count
         let rl = entries.filter { $0.direction == .copyRightToLeft }.count
         let eq = entries.filter { $0.direction == .equal }.count
-        statusBanner = "Total: \(entries.count) | [->] \(lr) | [==] \(eq) | [<-] \(rl)"
+        let del = entries.filter { $0.direction == .deleteRight }.count
+        statusBanner = "Total: \(entries.count) | [->] \(lr) | [==] \(eq) | [<-] \(rl)" + (del > 0 ? " | [X->] \(del)" : "")
     }
 
     private func cycleDirection(for entryID: String) {
         guard let idx = entries.firstIndex(where: { $0.id == entryID }) else { return }
+        awaitingConfirmation = false
         switch entries[idx].direction {
         case .copyLeftToRight: entries[idx].direction = .copyRightToLeft
         case .copyRightToLeft: entries[idx].direction = .skip

@@ -50,36 +50,75 @@ public enum ChecksumEngine {
     }()
 
     public static func crc32(ofData data: Data) -> UInt32 {
-        var crc: UInt32 = 0xFFFFFFFF
-        for byte in data {
-            let idx = Int((crc ^ UInt32(byte)) & 0xFF)
-            crc = (crc >> 8) ^ crc32Table[idx]
+        crc32Final(crc32Update(0xFFFFFFFF, data))
+    }
+
+    /// Running CRC32: start with 0xFFFFFFFF, feed chunks, finish with `crc32Final`.
+    static func crc32Update(_ start: UInt32, _ data: Data) -> UInt32 {
+        var crc = start
+        let table = crc32Table
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            for byte in raw {
+                crc = (crc >> 8) ^ table[Int((crc ^ UInt32(byte)) & 0xFF)]
+            }
         }
-        return crc ^ 0xFFFFFFFF
+        return crc
+    }
+
+    static func crc32Final(_ crc: UInt32) -> UInt32 { crc ^ 0xFFFFFFFF }
+
+    /// Reads a file in chunks (never the whole file at once: multi-GB files on external or network
+    /// volumes would otherwise be loaded into memory). `shouldContinue` is asked between chunks;
+    /// returning false throws `TransferCancelledError`.
+    static func forEachChunk(ofFileAt path: String, chunkSize: Int = 4 << 20,
+                             shouldContinue: () -> Bool = { true }, _ body: (Data) -> Void) throws {
+        guard let handle = FileHandle(forReadingAtPath: path) else {
+            throw NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoSuchFileError,
+                          userInfo: [NSLocalizedDescriptionKey: "Cannot open \((path as NSString).lastPathComponent)",
+                                     NSFilePathErrorKey: path])
+        }
+        defer { try? handle.close() }
+        while true {
+            if !shouldContinue() { throw TransferCancelledError() }
+            let chunk = try autoreleasepool { try handle.read(upToCount: chunkSize) } ?? Data()
+            if chunk.isEmpty { break }
+            body(chunk)
+        }
     }
 
     public static func crc32(ofFileAt path: String) throws -> String {
-        let data = try Data(contentsOf: URL(fileURLWithPath: path), options: [.mappedIfSafe])
-        return String(format: "%08X", crc32(ofData: data))
+        String(format: "%08X", try crc32Value(ofFileAt: path))
+    }
+
+    static func crc32Value(ofFileAt path: String, shouldContinue: () -> Bool = { true }) throws -> UInt32 {
+        var crc: UInt32 = 0xFFFFFFFF
+        try forEachChunk(ofFileAt: path, shouldContinue: shouldContinue) { crc = crc32Update(crc, $0) }
+        return crc32Final(crc)
     }
 
     public static func computeChecksum(ofFileAt path: String, kind: ChecksumKind) throws -> String {
-        let data = try Data(contentsOf: URL(fileURLWithPath: path), options: [.mappedIfSafe])
+        func hex<D: Sequence>(_ digest: D) -> String where D.Element == UInt8 {
+            digest.map { String(format: "%02x", $0) }.joined()
+        }
         switch kind {
         case .crc32:
-            return String(format: "%08x", crc32(ofData: data))
+            return String(format: "%08x", try crc32Value(ofFileAt: path))
         case .md5:
-            let digest = Insecure.MD5.hash(data: data)
-            return digest.map { String(format: "%02x", $0) }.joined()
+            var h = Insecure.MD5()
+            try forEachChunk(ofFileAt: path) { h.update(data: $0) }
+            return hex(h.finalize())
         case .sha1:
-            let digest = Insecure.SHA1.hash(data: data)
-            return digest.map { String(format: "%02x", $0) }.joined()
+            var h = Insecure.SHA1()
+            try forEachChunk(ofFileAt: path) { h.update(data: $0) }
+            return hex(h.finalize())
         case .sha256:
-            let digest = SHA256.hash(data: data)
-            return digest.map { String(format: "%02x", $0) }.joined()
+            var h = SHA256()
+            try forEachChunk(ofFileAt: path) { h.update(data: $0) }
+            return hex(h.finalize())
         case .sha512:
-            let digest = SHA512.hash(data: data)
-            return digest.map { String(format: "%02x", $0) }.joined()
+            var h = SHA512()
+            try forEachChunk(ofFileAt: path) { h.update(data: $0) }
+            return hex(h.finalize())
         }
     }
 

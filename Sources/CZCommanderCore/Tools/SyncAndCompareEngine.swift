@@ -66,6 +66,9 @@ public enum DirectorySyncEngine {
         let stdRight = (rightRoot as NSString).standardizingPath
         let matcher = WildcardMaskMatcher(expression: options.fileMask)
 
+        // An unreadable left folder (offline volume, no permission) looks empty: it must never turn
+        // every right-side file into "delete".
+        let leftReadable = (try? FileManager.default.contentsOfDirectory(atPath: stdLeft)) != nil
         let leftMap = collectRelativeFileMap(root: stdLeft, recursive: options.includeSubdirs, matcher: matcher)
         let rightMap = collectRelativeFileMap(root: stdRight, recursive: options.includeSubdirs, matcher: matcher)
 
@@ -84,11 +87,12 @@ public enum DirectorySyncEngine {
             let lItem = lEntry?.item
             let rItem = rEntry?.item
             let relPath = lEntry?.rel ?? rEntry?.rel ?? key
-            let direction = determineDirection(
+            var direction = determineDirection(
                 left: lItem,
                 right: rItem,
                 options: options
             )
+            if direction == .deleteRight && !leftReadable { direction = .skip }
             entries.append(
                 SyncComparisonEntry(
                     id: relPath,
@@ -249,8 +253,10 @@ public enum DirectorySyncEngine {
                 transferredBytes += rItem.size
 
             case .deleteRight:
-                if fm.fileExists(atPath: rightTarget) {
-                    try FileSystemEngine.removeExistingUnlockingIfNeeded(atPath: rightTarget)
+                // To the Trash (restorable), never a permanent delete.
+                var st = stat()
+                if lstat(rightTarget, &st) == 0 {
+                    try fm.trashItem(at: URL(fileURLWithPath: rightTarget), resultingItemURL: nil)
                     deletedR += 1
                 }
 

@@ -230,6 +230,12 @@ if /usr/bin/security find-identity -p codesigning 2>/dev/null | grep -q "\"$SIGN
     echo "    signing with: $SIGN_ID"
     /usr/bin/codesign --force --deep --identifier com.czcommander.macos --sign "$SIGN_ID" "$APP_BUNDLE"
 else
+    if [[ "${CZ_REQUIRE_SIGN_ID:-0}" == "1" ]]; then
+        # A release must be signed with the stable identity: installed copies only accept updates
+        # signed by the same certificate.
+        echo "    ERROR: signing identity '$SIGN_ID' not found; a release cannot be ad-hoc signed." >&2
+        exit 1
+    fi
     echo "    WARNING: '$SIGN_ID' not found, ad-hoc signing (privacy prompts will repeat after rebuilds)"
     /usr/bin/codesign --force --deep --identifier com.czcommander.macos --sign - "$APP_BUNDLE" 2>/dev/null || true
 fi
