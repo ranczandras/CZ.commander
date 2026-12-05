@@ -332,20 +332,57 @@ public struct ContentComparisonReport: Sendable {
 }
 
 public enum CompareByContentEngine {
+    /// Files bigger than this are not diffed as text (the line diff needs the whole text in
+    /// memory); they are compared byte by byte, streamed, and shown as hex instead.
+    public static let maxTextCompareBytes: Int64 = 16 * 1024 * 1024
+    /// Rows shown in a binary comparison (16 bytes each): only this prefix is read for display.
+    private static let binaryShownRows = 2000
+    private static let binaryBytesPerRow = 16
+    private static let streamChunkSize = 1024 * 1024
+
+    /// `shouldContinue` is polled between read blocks; when it returns false the comparison
+    /// stops and throws `CancellationError`. Neither file is read whole: text mode is used only
+    /// for files up to `maxTextCompareBytes`, bigger ones are streamed in blocks.
     public static func compareFiles(
         leftPath: String,
         rightPath: String,
         ignoreCase: Bool = false,
         ignoreRepeatedSpaces: Bool = false,
-        forceBinaryMode: Bool = false
+        forceBinaryMode: Bool = false,
+        shouldContinue: () -> Bool = { true }
     ) throws -> ContentComparisonReport {
-        let leftData = try Data(contentsOf: URL(fileURLWithPath: leftPath), options: [.mappedIfSafe])
-        let rightData = try Data(contentsOf: URL(fileURLWithPath: rightPath), options: [.mappedIfSafe])
+        let leftSize = try regularFileSize(leftPath)
+        let rightSize = try regularFileSize(rightPath)
 
-        let isBinary = forceBinaryMode || looksLikeBinary(leftData) || looksLikeBinary(rightData)
-        if isBinary {
-            return compareBinary(leftData: leftData, rightData: rightData)
+        guard let leftHandle = FileHandle(forReadingAtPath: leftPath) else {
+            throw CocoaError(.fileReadNoPermission, userInfo: [NSFilePathErrorKey: leftPath])
         }
+        defer { try? leftHandle.close() }
+        guard let rightHandle = FileHandle(forReadingAtPath: rightPath) else {
+            throw CocoaError(.fileReadNoPermission, userInfo: [NSFilePathErrorKey: rightPath])
+        }
+        defer { try? rightHandle.close() }
+
+        // The binary sniff only ever looked at the first 4 KB.
+        let leftHead = try leftHandle.read(upToCount: 4096) ?? Data()
+        let rightHead = try rightHandle.read(upToCount: 4096) ?? Data()
+
+        let tooBigForText = leftSize > maxTextCompareBytes || rightSize > maxTextCompareBytes
+        let isBinary = forceBinaryMode || tooBigForText || looksLikeBinary(leftHead) || looksLikeBinary(rightHead)
+        if isBinary {
+            return try compareBinaryStreaming(
+                leftHandle: leftHandle, leftHead: leftHead, leftSize: leftSize,
+                rightHandle: rightHandle, rightHead: rightHead, rightSize: rightSize,
+                shouldContinue: shouldContinue
+            )
+        }
+
+        var leftData = leftHead
+        if let rest = try leftHandle.readToEnd() { leftData.append(rest) }
+        guard shouldContinue() else { throw CancellationError() }
+        var rightData = rightHead
+        if let rest = try rightHandle.readToEnd() { rightData.append(rest) }
+        guard shouldContinue() else { throw CancellationError() }
 
         let leftStr = String(data: leftData, encoding: .utf8) ?? String(data: leftData, encoding: .isoLatin1) ?? ""
         let rightStr = String(data: rightData, encoding: .utf8) ?? String(data: rightData, encoding: .isoLatin1) ?? ""
@@ -356,6 +393,19 @@ public enum CompareByContentEngine {
             ignoreCase: ignoreCase,
             ignoreRepeatedSpaces: ignoreRepeatedSpaces
         )
+    }
+
+    /// Size of a regular file (symlinks followed). Anything else (a FIFO, a device, a folder)
+    /// is refused: reading it could block forever or never end.
+    private static func regularFileSize(_ path: String) throws -> Int64 {
+        var st = stat()
+        guard stat(path, &st) == 0 else {
+            throw CocoaError(.fileReadNoSuchFile, userInfo: [NSFilePathErrorKey: path])
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw CocoaError(.fileReadUnsupportedScheme, userInfo: [NSFilePathErrorKey: path])
+        }
+        return Int64(st.st_size)
     }
 
     public static func compareTextStrings(
@@ -493,19 +543,53 @@ public enum CompareByContentEngine {
         )
     }
 
-    private static func compareBinary(leftData: Data, rightData: Data) -> ContentComparisonReport {
-        let identical = leftData == rightData
+    /// Reads only the shown prefix (2000 rows of 16 bytes) for the hex rows; whether the files
+    /// are identical is decided by the sizes and then a block-by-block streamed comparison, so
+    /// two multi-GB images are never held in memory.
+    private static func compareBinaryStreaming(
+        leftHandle: FileHandle, leftHead: Data, leftSize: Int64,
+        rightHandle: FileHandle, rightHead: Data, rightSize: Int64,
+        shouldContinue: () -> Bool
+    ) throws -> ContentComparisonReport {
+        let bytesPerRow = binaryBytesPerRow
+        let shown = binaryShownRows * bytesPerRow
+
+        func readShownPrefix(_ handle: FileHandle, head: Data) throws -> Data {
+            var data = head
+            if data.count >= shown { return Data(data.prefix(shown)) }
+            while data.count < shown, let more = try handle.read(upToCount: shown - data.count), !more.isEmpty {
+                data.append(more)
+            }
+            return data
+        }
+        let leftShown = try readShownPrefix(leftHandle, head: leftHead)
+        let rightShown = try readShownPrefix(rightHandle, head: rightHead)
+
+        var identical = leftSize == rightSize && leftShown == rightShown
+        // Both handles stand right after the shown prefix (the 4 KB head is shorter than the
+        // 32 KB prefix), so the rest is compared from the same offset.
+        if identical {
+            while true {
+                guard shouldContinue() else { throw CancellationError() }
+                let l = try leftHandle.read(upToCount: streamChunkSize) ?? Data()
+                let r = try rightHandle.read(upToCount: streamChunkSize) ?? Data()
+                if l != r { identical = false; break }
+                if l.isEmpty { break }
+            }
+        }
+        guard shouldContinue() else { throw CancellationError() }
+
+        return buildBinaryReport(lBytes: [UInt8](leftShown), rBytes: [UInt8](rightShown), identical: identical)
+    }
+
+    private static func buildBinaryReport(lBytes: [UInt8], rBytes: [UInt8], identical: Bool) -> ContentComparisonReport {
         var mismatches: [BinaryDiffMismatch] = []
         var rows: [SideBySideDiffRow] = []
 
-        let bytesPerRow = 16
-        // Only the first 2000 rows are shown: copy just those bytes (not two whole 8 GB images).
-        let shown = 2000 * bytesPerRow
-        let lBytes = Array(leftData.prefix(shown))
-        let rBytes = Array(rightData.prefix(shown))
+        let bytesPerRow = binaryBytesPerRow
         let maxLen = max(lBytes.count, rBytes.count)
 
-        let totalRows = min(2000, (maxLen + bytesPerRow - 1) / bytesPerRow)
+        let totalRows = min(binaryShownRows, (maxLen + bytesPerRow - 1) / bytesPerRow)
 
         for rowIdx in 0..<totalRows {
             let offset = rowIdx * bytesPerRow

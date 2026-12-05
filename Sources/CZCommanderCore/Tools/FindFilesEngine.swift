@@ -150,7 +150,10 @@ public struct FindFilesResult: Sendable {
 }
 
 public enum FindFilesEngine {
-    public static func search(query: FindFilesQuery) -> FindFilesResult {
+    /// `shouldContinue` is polled for every directory entry and between content-search blocks;
+    /// once it returns false the search stops early and returns what it found so far (callers
+    /// that cancel are expected to drop that partial result).
+    public static func search(query: FindFilesQuery, shouldContinue: () -> Bool = { true }) -> FindFilesResult {
         let fm = FileManager.default
         var candidateItems: [FileItem] = []
         var scannedFiles = 0
@@ -160,23 +163,26 @@ public enum FindFilesEngine {
         let now = Date()
 
         for rawRoot in query.searchInPaths {
+            guard shouldContinue() else { break }
             let root = (rawRoot as NSString).standardizingPath
             guard fm.fileExists(atPath: root) else { continue }
 
             let rootItems = collectCandidates(
                 atRoot: root,
                 maxDepth: query.maxDepth,
-                includeHidden: query.includeHidden
+                includeHidden: query.includeHidden,
+                shouldContinue: shouldContinue
             )
 
             for item in rootItems {
+                guard shouldContinue() else { break }
                 if item.isDirectory {
                     scannedDirs += 1
                 } else {
                     scannedFiles += 1
                 }
 
-                if evaluateCandidate(item, query: query, matcher: matcher, now: now) {
+                if evaluateCandidate(item, query: query, matcher: matcher, now: now, shouldContinue: shouldContinue) {
                     candidateItems.append(item)
                 }
 
@@ -208,12 +214,13 @@ public enum FindFilesEngine {
             }
         }
 
-        if query.findDuplicates {
+        if query.findDuplicates && shouldContinue() {
             let groups = groupDuplicates(
                 items: candidateItems.filter { !$0.isDirectory && $0.archiveContainerPath == nil },
                 sameName: query.duplicatesSameName,
                 sameSize: query.duplicatesSameSize,
-                sameContent: query.duplicatesSameContent
+                sameContent: query.duplicatesSameContent,
+                shouldContinue: shouldContinue
             )
             let flattened = groups.flatMap { $0 }
             return FindFilesResult(
@@ -235,7 +242,8 @@ public enum FindFilesEngine {
     private static func collectCandidates(
         atRoot rootPath: String,
         maxDepth: Int?,
-        includeHidden: Bool
+        includeHidden: Bool,
+        shouldContinue: () -> Bool
     ) -> [FileItem] {
         let fm = FileManager.default
         var results: [FileItem] = []
@@ -253,6 +261,7 @@ public enum FindFilesEngine {
 
         guard let enumerator = fm.enumerator(atPath: rootPath) else { return [] }
         while let rel = enumerator.nextObject() as? String {
+            guard shouldContinue() else { break }
             let depth = rel.split(separator: "/").count - 1
             if let maxD = maxDepth, depth > maxD {
                 enumerator.skipDescendants()
@@ -278,7 +287,8 @@ public enum FindFilesEngine {
         _ item: FileItem,
         query: FindFilesQuery,
         matcher: WildcardMaskMatcher,
-        now: Date
+        now: Date,
+        shouldContinue: () -> Bool
     ) -> Bool {
         if query.onlyDirectories && !item.isDirectory { return false }
         if query.onlyFiles && item.isDirectory { return false }
@@ -318,7 +328,9 @@ public enum FindFilesEngine {
         }
 
         if !query.findText.isEmpty {
-            let contains = fileContainsText(atPath: item.fullPath, query: query)
+            let contains = fileContainsText(atPath: item.fullPath, query: query, shouldContinue: shouldContinue)
+            // A cancelled scan of this file proves nothing either way: leave the file out.
+            guard shouldContinue() else { return false }
             if query.invertTextMatch {
                 if contains { return false }
             } else {
@@ -333,7 +345,11 @@ public enum FindFilesEngine {
     /// still found) instead of being read and decoded whole into memory.
     private static let textSearchBlockSize = 8 * 1024 * 1024
 
-    private static func fileContainsText(atPath path: String, query: FindFilesQuery) -> Bool {
+    private static func fileContainsText(
+        atPath path: String,
+        query: FindFilesQuery,
+        shouldContinue: () -> Bool = { true }
+    ) -> Bool {
         // Only regular files (links followed, as before): opening a FIFO or a device would block
         // the search forever.
         var st = stat()
@@ -353,6 +369,7 @@ public enum FindFilesEngine {
         var carry = Data()
         var isFirstBlock = true
         while true {
+            guard shouldContinue() else { return false }
             let block: Data
             do {
                 guard let read = try handle.read(upToCount: textSearchBlockSize), !read.isEmpty else { break }
@@ -452,7 +469,8 @@ public enum FindFilesEngine {
         items: [FileItem],
         sameName: Bool,
         sameSize: Bool,
-        sameContent: Bool
+        sameContent: Bool,
+        shouldContinue: () -> Bool = { true }
     ) -> [[FileItem]] {
         guard !items.isEmpty else { return [] }
 
@@ -483,6 +501,7 @@ public enum FindFilesEngine {
         for group in candidateGroups {
             var hashBuckets: [String: [FileItem]] = [:]
             for item in group {
+                guard shouldContinue() else { return [] }
                 if let sha = try? ChecksumEngine.computeChecksum(ofFileAt: item.fullPath, kind: .sha256) {
                     var decorated = item
                     decorated.descriptionComment = "SHA256: \(sha.prefix(12))..."

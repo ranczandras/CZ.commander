@@ -237,6 +237,11 @@ public struct FindFilesSheetView: View {
 
     @State private var selectedTab = 0
     @State private var isSearching = false
+    /// The running search: cancelled on Stop, on close and when a new search starts.
+    @State private var searchTask: Task<Void, Never>? = nil
+    /// Bumped for every search start/stop; a finishing search whose number is no longer current
+    /// is stale and its result is dropped.
+    @State private var searchGeneration = 0
 
     public init(viewModel: CommanderViewModel, initialPath: String) {
         self.viewModel = viewModel
@@ -251,6 +256,11 @@ public struct FindFilesSheetView: View {
                 Text("Find Files (Alt+F7)")
                     .font(.headline)
                 Spacer()
+                if isSearching {
+                    Button("Stop") {
+                        stopSearch()
+                    }
+                }
                 Button(isSearching ? "Searching…" : "Start Search") {
                     runSearch()
                 }
@@ -410,25 +420,48 @@ public struct FindFilesSheetView: View {
         }
         .padding(18)
         .frame(minWidth: 860, minHeight: 560)
+        .onDisappear {
+            // Closing the window must not leave a search walking the disk in the background.
+            cancelRunningSearch()
+        }
     }
 
     /// Runs the search off the main thread so the window stays responsive (searching a whole
     /// home folder can take a while). Starts only on "Start Search", like Total Commander.
     private func runSearch() {
         guard !isSearching else { return }
+        cancelRunningSearch()
+        let generation = searchGeneration
         isSearching = true
         statusText = "Searching…"
         let q = query
-        Task.detached(priority: .userInitiated) {
-            let res = FindFilesEngine.search(query: q)
+        searchTask = Task.detached(priority: .userInitiated) {
+            let res = FindFilesEngine.search(query: q, shouldContinue: { !Task.isCancelled })
+            if Task.isCancelled { return }
             await MainActor.run {
+                guard generation == searchGeneration else { return }
                 results = res.matchedItems
                 duplicateGroups = res.duplicateGroups
                 selectedResultID = results.first?.id
                 statusText = "Found \(results.count) item(s) (scanned \(res.scannedFilesCount) files, \(res.scannedDirectoriesCount) folders)"
                 isSearching = false
+                searchTask = nil
             }
         }
+    }
+
+    private func stopSearch() {
+        guard isSearching else { return }
+        cancelRunningSearch()
+        statusText = "Search stopped."
+    }
+
+    /// Cancels the running search (if any) and makes any result it still delivers stale.
+    private func cancelRunningSearch() {
+        searchTask?.cancel()
+        searchTask = nil
+        searchGeneration += 1
+        isSearching = false
     }
 }
 
@@ -685,6 +718,12 @@ public struct CompareByContentSheetView: View {
     @State private var binaryMode: Bool = false
     @State private var report: ContentComparisonReport? = nil
     @State private var currentDiffCursor: Int = 0
+    /// The comparison runs in the background (big files take a while); a toggle change or
+    /// closing the sheet cancels it, and a result whose generation is no longer current is dropped.
+    @State private var compareTask: Task<Void, Never>? = nil
+    @State private var compareGeneration = 0
+    @State private var isComparing = false
+    @State private var compareFailed = false
     private func dismiss() { CommanderDialog.close(viewModel) }
 
 
@@ -752,7 +791,20 @@ public struct CompareByContentSheetView: View {
             }
 
             HStack {
-                if let rep = report {
+                if isComparing {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Comparing…")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                } else if compareFailed {
+                    Text("The files could not be read.")
+                        .font(.subheadline)
+                        .foregroundColor(.red)
+                    Spacer()
+                }
+                if !isComparing, let rep = report {
                     if rep.areIdentical {
                         Label(
                             "The two files are identical!",
@@ -760,6 +812,11 @@ public struct CompareByContentSheetView: View {
                         )
                         .foregroundColor(.green)
                         .font(.headline)
+                    } else if rep.differenceRowIndices.isEmpty {
+                        // Only the start of a binary file is shown; the difference is further on.
+                        Text("The files differ (after the shown part)")
+                            .font(.subheadline)
+                            .foregroundColor(.orange)
                     } else {
                         Text("\(rep.differenceRowIndices.count) difference(s) found")
                             .font(.subheadline)
@@ -792,17 +849,41 @@ public struct CompareByContentSheetView: View {
         .onAppear {
             recompute()
         }
+        .onDisappear {
+            compareTask?.cancel()
+            compareTask = nil
+            compareGeneration += 1
+        }
     }
 
+    /// Compares off the main thread: reading and diffing big files must not freeze the window.
     private func recompute() {
-        report = try? CompareByContentEngine.compareFiles(
-            leftPath: leftPath,
-            rightPath: rightPath,
-            ignoreCase: ignoreCase,
-            ignoreRepeatedSpaces: ignoreSpaces,
-            forceBinaryMode: binaryMode
-        )
-        currentDiffCursor = 0
+        compareTask?.cancel()
+        compareGeneration += 1
+        let generation = compareGeneration
+        isComparing = true
+        compareFailed = false
+        let left = leftPath, right = rightPath
+        let ic = ignoreCase, ispaces = ignoreSpaces, binary = binaryMode
+        compareTask = Task.detached(priority: .userInitiated) {
+            let rep = try? CompareByContentEngine.compareFiles(
+                leftPath: left,
+                rightPath: right,
+                ignoreCase: ic,
+                ignoreRepeatedSpaces: ispaces,
+                forceBinaryMode: binary,
+                shouldContinue: { !Task.isCancelled }
+            )
+            if Task.isCancelled { return }
+            await MainActor.run {
+                guard generation == compareGeneration else { return }
+                report = rep
+                compareFailed = rep == nil
+                currentDiffCursor = 0
+                isComparing = false
+                compareTask = nil
+            }
+        }
     }
 
     private func diffRowColor(_ kind: DiffLineKind, isLeft: Bool) -> Color {
