@@ -683,8 +683,25 @@ public final class CommanderAppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        // CZ_SNAPSHOT_LIVE=/clip.mov plays a DXV / Hap clip in the live player and saves
+        // live_1.png / live_2.png (2 s apart) plus the playing time to live_info.txt.
+        if let clip = env["CZ_SNAPSHOT_LIVE"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                LiveVideoPlayer.shared.open(path: clip, panel: CommanderViewModel.shared.activePanel)
+                for (n, delay) in [(1, 3.0), (2, 5.0)] {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                        let url = URL(fileURLWithPath: dir).appendingPathComponent("live_\(n).png")
+                        let line = "live_\(n): " + LiveVideoPlayer.shared.snapshot(to: url) + "\n"
+                        let info = (dir as NSString).appendingPathComponent("live_info.txt")
+                        if !FileManager.default.fileExists(atPath: info) { FileManager.default.createFile(atPath: info, contents: nil) }
+                        if let h = FileHandle(forWritingAtPath: info) { h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); h.closeFile() }
+                    }
+                }
+            }
+        }
         let typeDelay = env["CZ_SNAPSHOT_TYPE"].map { 3.0 + Double($0.count) * 0.15 + Double($0.filter { $0 == "@" }.count) * 1.5 + 1.5 } ?? 0
-        DispatchQueue.main.asyncAfter(deadline: .now() + max(typeDelay, env["CZ_SNAPSHOT_PATH"] == nil ? 2.0 : 5.0)) { shoot(0) }
+        let liveDelay = env["CZ_SNAPSHOT_LIVE"] == nil ? 0.0 : 7.5
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(typeDelay, liveDelay, env["CZ_SNAPSHOT_PATH"] == nil ? 2.0 : 5.0)) { shoot(0) }
     }
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

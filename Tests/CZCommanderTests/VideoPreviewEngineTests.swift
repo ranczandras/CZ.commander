@@ -54,16 +54,6 @@ final class VideoPreviewEngineTests: XCTestCase {
         _ = VideoPreviewEngine.videoCodec(path: write("cut.mov", truncated))
     }
 
-    func testPreviewPathFollowsFileVersion() throws {
-        let path = write("loop.mov", movie(codec: "DXD3"))
-        let cache = URL(fileURLWithPath: root + "/cache")
-        let first = try XCTUnwrap(VideoPreviewEngine.previewPath(for: path, cacheDirectory: cache))
-        XCTAssertTrue(first.hasSuffix("/loop.mp4"))
-        XCTAssertNil(VideoPreviewEngine.cachedPreview(for: path, cacheDirectory: cache))
-        fm.createFile(atPath: path, contents: movie(codec: "DXD3", mdat: Data(count: 9000)))
-        XCTAssertNotEqual(VideoPreviewEngine.previewPath(for: path, cacheDirectory: cache), first, "a changed clip gets a new preview")
-    }
-
     func testProgressParsing() {
         let state = FFmpegProgressState()
         XCTAssertNil(state.consume(Data("Input #0, mov\n  Duration: 00:00:10.00, start: 0.000000, bitrate: 1 kb/s\n".utf8)))

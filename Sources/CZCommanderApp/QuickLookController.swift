@@ -3,8 +3,8 @@ import Quartz
 import CZCommanderCore
 
 // F3 on images, video and audio opens macOS Quick Look (the Finder space-bar preview) instead
-// of the built-in Lister. Videos Quick Look cannot decode (Resolume DXV, Hap, NotchLC) are shown
-// through a converted preview (VideoPreviewManager). Several selected media files can be paged with the arrow keys;
+// of the built-in Lister. Videos Quick Look cannot decode (Resolume DXV, Hap, NotchLC) play live
+// in LiveVideoPlayer instead. Several selected media files can be paged with the arrow keys;
 // moving the panel cursor while the preview is open previews the new item.
 
 @MainActor
@@ -49,21 +49,19 @@ final class QuickLookController: NSObject, QLPreviewPanelDataSource, QLPreviewPa
             close()
             return true
         }
-        guard let focused = panel.actionableItems.first, PanelController.isQuickLookMedia(focused) else { return false }
-        // DXV / Hap / NotchLC: Quick Look cannot decode them. F3 converts the clip once (F3
-        // again while it converts stops that), then the converted copy is shown.
-        let previews = VideoPreviewManager.shared
-        if previews.isConverting(focused.fullPath) {
-            previews.cancel()
+        if LiveVideoPlayer.shared.isOpen {
+            LiveVideoPlayer.shared.close()
             return true
         }
-        if VideoPreviewManager.needsConversion(focused.fullPath) {
-            previews.prepare(path: focused.fullPath, panel: panel)
+        guard let focused = panel.actionableItems.first, PanelController.isQuickLookMedia(focused) else { return false }
+        // DXV / Hap / NotchLC: Quick Look cannot decode them, so they play live (ffmpeg).
+        if LiveVideoPlayer.plays(focused.fullPath) {
+            LiveVideoPlayer.shared.open(path: focused.fullPath, panel: panel)
             return true
         }
         let selected = panel.actionableItems.filter { PanelController.isQuickLookMedia($0) }
         let list = selected.count > 1 ? selected : [focused]
-        show(paths: list.map { VideoPreviewManager.displayPath(for: $0.fullPath) },
+        show(paths: list.map(\.fullPath),
              index: list.firstIndex { $0.id == panel.focusedItem?.id } ?? 0)
         return true
     }
@@ -80,12 +78,11 @@ final class QuickLookController: NSObject, QLPreviewPanelDataSource, QLPreviewPa
             panel.moveCursor(by: event.keyCode == 125 ? 1 : -1)
             if let item = panel.focusedItem, !item.isParentDirectoryEntry, !item.isDirectory,
                item.archiveContainerPath == nil {
-                if VideoPreviewManager.needsConversion(item.fullPath) {
-                    // Shown (as its icon) until the converted preview replaces it.
-                    show(paths: [item.fullPath])
-                    VideoPreviewManager.shared.prepare(path: item.fullPath, panel: panel)
+                if LiveVideoPlayer.plays(item.fullPath) {
+                    close()
+                    LiveVideoPlayer.shared.open(path: item.fullPath, panel: panel)
                 } else {
-                    show(paths: [VideoPreviewManager.displayPath(for: item.fullPath)])
+                    show(paths: [item.fullPath])
                 }
             }
             return true
