@@ -6,6 +6,7 @@ import CZCommanderCore
 
 /// Background thumbnail generation for the Thumbs view.
 /// - `.braw` clips: first frame decoded through the Blackmagic RAW API (if a decoder is installed)
+/// - DXV / Hap / NotchLC clips: first frame through ffmpeg (when it is installed)
 /// - everything else: macOS QuickLook (images, video, PDF, documents, any installed QL extension)
 /// Results are cached in memory by path + modification date + size.
 final class ThumbnailLoader: @unchecked Sendable {
@@ -17,6 +18,14 @@ final class ThumbnailLoader: @unchecked Sendable {
         let q = OperationQueue()
         q.maxConcurrentOperationCount = 1
         q.qualityOfService = .userInitiated
+        return q
+    }()
+
+    /// ffmpeg frame grabs for DXV / Hap / NotchLC (Quick Look cannot decode them).
+    private let ffmpegQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.maxConcurrentOperationCount = 2
+        q.qualityOfService = .utility
         return q
     }()
 
@@ -41,6 +50,8 @@ final class ThumbnailLoader: @unchecked Sendable {
         let image: NSImage?
         if item.ext.lowercased() == "braw" {
             image = await brawThumbnail(path: item.fullPath, pixelSize: pixelSize)
+        } else if VideoPreviewEngine.needsConvertedPreview(path: item.fullPath) {
+            image = await ffmpegThumbnail(path: item.fullPath, pixelSize: pixelSize)
         } else {
             image = await quickLookThumbnail(path: item.fullPath, pointSize: pointSize, scale: scale)
         }
@@ -57,6 +68,26 @@ final class ThumbnailLoader: @unchecked Sendable {
                 }
                 let image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
                 continuation.resume(returning: image)
+            }
+        }
+    }
+
+    /// First frame through ffmpeg, if ffmpeg is installed (never asks to download it).
+    private func ffmpegThumbnail(path: String, pixelSize: Int) async -> NSImage? {
+        await withCheckedContinuation { continuation in
+            ffmpegQueue.addOperation {
+                guard let ffmpeg = VideoPreviewEngine.locateFFmpeg() else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let out = (NSTemporaryDirectory() as NSString).appendingPathComponent("czc-thumb-\(UUID().uuidString).jpg")
+                defer { try? FileManager.default.removeItem(atPath: out) }
+                guard VideoPreviewEngine.extractFrame(source: path, ffmpeg: ffmpeg, maxPixelSize: pixelSize, output: out),
+                      let data = FileManager.default.contents(atPath: out) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: NSImage(data: data))
             }
         }
     }
