@@ -140,6 +140,13 @@ public enum VolumeScanner {
         }
     }
 
+    /// The volume that holds `path` (any folder on it), with its mount point as `path`.
+    public static func volumeInfo(containing path: String) -> VolumeInfo? {
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        let root = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.volumeURLKey]).volume
+        return volumeInfo(forPath: root?.path ?? path)
+    }
+
     public static func volumeInfo(forPath path: String, customName: String? = nil) -> VolumeInfo? {
         let fm = FileManager.default
         let url = URL(fileURLWithPath: path)

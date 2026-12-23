@@ -284,7 +284,8 @@ public final class PanelController: ObservableObject {
     /// re-render the panel. Keyed by tab id; moves with the tabs on swap.
     var tabSelections: [UUID: Set<String>] = [:]
     var tabPreviousSelections: [UUID: Set<String>] = [:]
-    @Published public var currentVolumeInfo: VolumeInfo?
+    /// Drive name and free space shown above the file list.
+    public let volumeStatus = PanelVolumeStatus()
     @Published public var errorMessage: String?
     @Published public var isQuickFilterVisible: Bool = false
     @Published public var isEditingPath: Bool = false
@@ -395,26 +396,25 @@ public final class PanelController: ObservableObject {
         do {
             switch activeTab.vfsMode {
             case .localDirectory(let path):
-                if currentVolumeInfo == nil || !path.hasPrefix(currentVolumeInfo?.path ?? "//none//") {
-                    currentVolumeInfo = VolumeScanner.volumeInfo(forPath: path)
-                }
+                volumeStatus.show(path: path)
                 if activeTab.viewMode == .branchView {
                     rawItems = FileSystemEngine.listBranchView(at: path, showHidden: showHiddenFiles)
                 } else {
                     rawItems = try FileSystemEngine.listDirectory(at: path, showHidden: showHiddenFiles, includeParentEntry: true)
                 }
             case .archive(let archivePath, let internalDir):
-                currentVolumeInfo = VolumeScanner.volumeInfo(forPath: (archivePath as NSString).deletingLastPathComponent)
+                volumeStatus.show(path: (archivePath as NSString).deletingLastPathComponent)
                 rawItems = try ArchiveEngine.listArchiveDirectory(archivePath: archivePath, internalDirectory: internalDir)
             case .searchResults(_, let items, let originPath):
-                currentVolumeInfo = VolumeScanner.volumeInfo(forPath: originPath)
+                volumeStatus.show(path: originPath)
                 var withParent = [FileItem.parentEntry(for: originPath)]
                 withParent.append(contentsOf: items)
                 rawItems = withParent
             case .remote(let profile, let remPath):
+                volumeStatus.show(path: nil)
                 rawItems = try RemoteConnectionEngine.listDirectory(profile: profile, remotePath: remPath)
             case .dropbox(let loc, let origin):
-                currentVolumeInfo = nil
+                volumeStatus.show(path: nil)
                 let (items, err) = dropboxRawItems(loc, origin: origin)
                 rawItems = items
                 if let err { errorMessage = err }
@@ -490,6 +490,13 @@ public final class PanelController: ObservableObject {
             regularEntries.sort { a, b in
                 if dirsFirst && a.isDirectory != b.isDirectory {
                     return a.isDirectory && !b.isDirectory
+                }
+                // Only files are sorted by size. Folders stay in name order, whichever sizes
+                // happen to be measured (Space), so they never jump around; when they are not
+                // kept first, they stand together at the small end.
+                if col == .size, a.isDirectory || b.isDirectory {
+                    if a.isDirectory != b.isDirectory { return a.isDirectory == asc }
+                    return a.name.localizedStandardCompare(b.name) == .orderedAscending
                 }
                 let cmp: ComparisonResult
                 switch col {
@@ -1992,6 +1999,22 @@ public final class CommanderViewModel: ObservableObject {
         }
         RunLoop.main.add(timer, forMode: .common)
         autosaveTimer = timer
+    }
+
+    private var freeSpaceTimer: Timer?
+
+    /// Keeps the free space of both panels current, also while copying or when another program
+    /// writes to the drive. Started by the app, never by tests.
+    public func startFreeSpaceUpdates() {
+        guard freeSpaceTimer == nil else { return }
+        let timer = Timer(timeInterval: 2, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                CommanderViewModel.shared.leftPanel.volumeStatus.refresh()
+                CommanderViewModel.shared.rightPanel.volumeStatus.refresh()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        freeSpaceTimer = timer
     }
 
     /// Writes the configuration if it differs from the last one written.

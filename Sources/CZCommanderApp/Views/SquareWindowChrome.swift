@@ -45,6 +45,7 @@ enum MainWindowController {
                 let env = ProcessInfo.processInfo.environment
                 if env["CZ_SNAPSHOT_DIR"] == nil || env["CZ_CONFIG_PATH"] != nil {
                     viewModel.startAutosave()
+                    viewModel.startFreeSpaceUpdates()
                 }
                 CommanderKeyboardRouter.shared.installMonitorsIfNeeded()
                 CommanderKeyboardRouter.shared.focusKeyCaptureView()

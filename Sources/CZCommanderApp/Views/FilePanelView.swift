@@ -165,12 +165,7 @@ public struct FilePanelView: View {
             .padding(.top, 4)
 
             HStack {
-                if let vol = panel.currentVolumeInfo {
-                    Text(vol.tcHeaderDescription())
-                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                        .foregroundColor(palette.regularFileText.swiftUIColor)
-                        .lineLimit(1)
-                }
+                VolumeStatusText(status: panel.volumeStatus, color: palette.regularFileText.swiftUIColor)
                 Spacer()
                 Button("\\") {
                     focusThisPanel()
@@ -207,7 +202,7 @@ public struct FilePanelView: View {
     private func driveButtonsRow(shortcutTitles: Bool, shortcutsAsMenu: Bool = false) -> some View {
         HStack(spacing: 3) {
             ForEach(viewModel.mountedVolumes) { vol in
-                let isCurrentVol = panel.currentPath == vol.path || (vol.path != "/" && panel.currentPath.hasPrefix(vol.path))
+                let isCurrentVol = panel.currentPath == vol.path || (vol.path != "/" && panel.currentPath.hasPrefix(vol.path + "/"))
                 Button {
                     focusThisPanel()
                     panel.navigateTo(path: vol.path)
@@ -949,5 +944,20 @@ struct PanelStatusLabel: NSViewRepresentable {
             if box?.label.stringValue != text { box?.label.stringValue = text }
         }
         box.refresh?()
+    }
+}
+
+/// `[Drive] (APFS) 51.52 GB free of 460.43 GB`; redraws alone when the number changes.
+private struct VolumeStatusText: View {
+    @ObservedObject var status: PanelVolumeStatus
+    let color: Color
+
+    var body: some View {
+        if let vol = status.info {
+            Text(vol.tcHeaderDescription())
+                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                .foregroundColor(color)
+                .lineLimit(1)
+        }
     }
 }
