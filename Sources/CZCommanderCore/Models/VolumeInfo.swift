@@ -50,9 +50,9 @@ public struct VolumeInfo: Identifiable, Hashable, Codable, Sendable {
     }
 
     /// Volume header text: `[Macintosh HD] 51.52 GB free of 460.43 GB`. The format is named only
-    /// when the drive cannot be written: `[USB] (NTFS, read only) 51.52 GB free of ...`
+    /// when the drive cannot be written: `[USB] (NTFS) 51.52 GB free of ...`
     public func tcHeaderDescription() -> String {
-        let note = isReadOnly ? "(\(shortFormatName), read only) " : ""
+        let note = isReadOnly ? "(\(shortFormatName)) " : ""
         return "[\(name)] \(note)\(FileItem.formatByteCount(freeBytes)) free of \(FileItem.formatByteCount(totalBytes))"
     }
 

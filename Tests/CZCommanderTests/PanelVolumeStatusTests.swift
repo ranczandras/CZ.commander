@@ -83,7 +83,7 @@ final class PanelVolumeStatusTests: XCTestCase {
             VolumeInfo(name: "USB", path: "/Volumes/USB", fileSystemType: type, totalBytes: 2 * gb, freeBytes: gb, isReadOnly: readOnly).tcHeaderDescription()
         }
         XCTAssertEqual(line("APFS", false), "[USB] 1.00 GB free of 2.00 GB")
-        XCTAssertEqual(line("Windows NT File System (NTFS)", true), "[USB] (NTFS, read only) 1.00 GB free of 2.00 GB")
+        XCTAssertEqual(line("Windows NT File System (NTFS)", true), "[USB] (NTFS) 1.00 GB free of 2.00 GB")
         XCTAssertEqual(line("NTFS", false), "[USB] 1.00 GB free of 2.00 GB")
         XCTAssertEqual(VolumeScanner.volumeInfo(containing: "/")?.isReadOnly, false)
         XCTAssertEqual(VolumeScanner.volumeInfo(containing: NSTemporaryDirectory())?.isReadOnly, false)
