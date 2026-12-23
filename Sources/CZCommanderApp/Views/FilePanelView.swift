@@ -947,7 +947,7 @@ struct PanelStatusLabel: NSViewRepresentable {
     }
 }
 
-/// `[Drive] (APFS) 51.52 GB free of 460.43 GB`; redraws alone when the number changes.
+/// `[Drive] 51.52 GB free of 460.43 GB`; redraws alone when the number changes.
 private struct VolumeStatusText: View {
     @ObservedObject var status: PanelVolumeStatus
     let color: Color

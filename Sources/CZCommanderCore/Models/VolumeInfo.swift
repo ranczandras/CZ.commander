@@ -45,9 +45,9 @@ public struct VolumeInfo: Identifiable, Hashable, Codable, Sendable {
         return Double(freeBytes) / Double(totalBytes)
     }
 
-    /// Volume header text: `[Macintosh HD] (APFS) 51.52 GB free of 460.43 GB`
+    /// Volume header text: `[Macintosh HD] 51.52 GB free of 460.43 GB`
     public func tcHeaderDescription() -> String {
-        "[\(name)] (\(fileSystemType)) \(FileItem.formatByteCount(freeBytes)) free of \(FileItem.formatByteCount(totalBytes))"
+        "[\(name)] \(FileItem.formatByteCount(freeBytes)) free of \(FileItem.formatByteCount(totalBytes))"
     }
 }
 
