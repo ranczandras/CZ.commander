@@ -10,6 +10,8 @@ public struct VolumeInfo: Identifiable, Hashable, Codable, Sendable {
     public let isRemovable: Bool
     public let isInternal: Bool
     public let isQuickShortcut: Bool
+    /// macOS cannot write to this drive (NTFS, a read-only disk image, ...).
+    public let isReadOnly: Bool
     public let sfSymbolName: String
 
     public init(
@@ -22,6 +24,7 @@ public struct VolumeInfo: Identifiable, Hashable, Codable, Sendable {
         isRemovable: Bool = false,
         isInternal: Bool = true,
         isQuickShortcut: Bool = false,
+        isReadOnly: Bool = false,
         sfSymbolName: String = "internaldrive"
     ) {
         self.id = id ?? path
@@ -33,6 +36,7 @@ public struct VolumeInfo: Identifiable, Hashable, Codable, Sendable {
         self.isRemovable = isRemovable
         self.isInternal = isInternal
         self.isQuickShortcut = isQuickShortcut
+        self.isReadOnly = isReadOnly
         self.sfSymbolName = sfSymbolName
     }
 
@@ -45,9 +49,17 @@ public struct VolumeInfo: Identifiable, Hashable, Codable, Sendable {
         return Double(freeBytes) / Double(totalBytes)
     }
 
-    /// Volume header text: `[Macintosh HD] 51.52 GB free of 460.43 GB`
+    /// Volume header text: `[Macintosh HD] 51.52 GB free of 460.43 GB`. The format is named only
+    /// when the drive cannot be written: `[USB] (NTFS, read only) 51.52 GB free of ...`
     public func tcHeaderDescription() -> String {
-        "[\(name)] \(FileItem.formatByteCount(freeBytes)) free of \(FileItem.formatByteCount(totalBytes))"
+        let note = isReadOnly ? "(\(shortFormatName), read only) " : ""
+        return "[\(name)] \(note)\(FileItem.formatByteCount(freeBytes)) free of \(FileItem.formatByteCount(totalBytes))"
+    }
+
+    /// macOS calls NTFS "Windows NT File System (NTFS)" or similar.
+    private var shortFormatName: String {
+        let name = fileSystemType.lowercased()
+        return name.contains("ntfs") || name.contains("windows nt") ? "NTFS" : fileSystemType
     }
 }
 
@@ -62,7 +74,8 @@ public enum VolumeScanner {
             .volumeAvailableCapacityForImportantUsageKey,
             .volumeIsRemovableKey,
             .volumeIsInternalKey,
-            .volumeLocalizedFormatDescriptionKey
+            .volumeLocalizedFormatDescriptionKey,
+            .volumeIsReadOnlyKey
         ]
 
         if let urls = fm.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) {
@@ -90,6 +103,7 @@ public enum VolumeScanner {
                         isRemovable: removable,
                         isInternal: isInternal,
                         isQuickShortcut: false,
+                        isReadOnly: path != "/" && res?.volumeIsReadOnly == true,
                         sfSymbolName: icon
                     )
                 )
@@ -157,7 +171,8 @@ public enum VolumeScanner {
             .volumeAvailableCapacityForImportantUsageKey,
             .volumeIsRemovableKey,
             .volumeIsInternalKey,
-            .volumeLocalizedFormatDescriptionKey
+            .volumeLocalizedFormatDescriptionKey,
+            .volumeIsReadOnlyKey
         ]
         let res = try? url.resourceValues(forKeys: keys)
         let attrs = try? fm.attributesOfFileSystem(forPath: path)
@@ -180,6 +195,8 @@ public enum VolumeScanner {
             isRemovable: removable,
             isInternal: isInternal,
             isQuickShortcut: false,
+            // The startup disk's system part is sealed, but the user's folders on it are writable.
+            isReadOnly: path != "/" && res?.volumeIsReadOnly == true,
             sfSymbolName: removable ? "externaldrive.fill" : "internaldrive.fill"
         )
     }
