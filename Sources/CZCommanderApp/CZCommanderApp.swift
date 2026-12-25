@@ -39,6 +39,12 @@ public struct CZCommanderMainApp: App {
 
         // 1. Files Menu
         CommandMenu("Files") {
+            // Cmd+Z itself is handled with the other panel keys, so text fields keep their own undo.
+            Button(viewModel.undoMenuTitle) {
+                viewModel.undoLast()
+            }
+            .disabled(viewModel.undoRecords.isEmpty)
+            Divider()
             Button("View in Lister (F3 / 3 / Cmd+3)") {
                 viewModel.triggerF3View()
             }
@@ -664,8 +670,9 @@ public final class CommanderAppDelegate: NSObject, NSApplicationDelegate {
                         let isReturn = ch == "^"
                         let isF5 = ch == "%"
                         let isSpace = ch == "~"
-                        let text = isBack ? "\u{7F}" : (isF3 ? "\u{F706}" : (isReturn ? "\r" : (isF5 ? "\u{F708}" : (isSpace ? " " : String(ch)))))
-                        if let ev = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                        let isUndo = ch == "`"  // Cmd+Z
+                        let text = isBack ? "\u{7F}" : (isF3 ? "\u{F706}" : (isReturn ? "\r" : (isF5 ? "\u{F708}" : (isSpace ? " " : (isUndo ? "z" : String(ch))))))
+                        if let ev = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: isUndo ? .command : [], timestamp: ProcessInfo.processInfo.systemUptime,
                                                      windowNumber: window.windowNumber, context: nil, characters: text,
                                                      charactersIgnoringModifiers: text, isARepeat: false, keyCode: isBack ? 51 : (isF3 ? 99 : (isReturn ? 36 : (isF5 ? 96 : (isSpace ? 49 : 0))))) {
                             NSApp.postEvent(ev, atStart: false)
@@ -852,6 +859,15 @@ public final class CommanderKeyboardRouter {
                 return true
             }
             return false
+        }
+
+        // Cmd+Z takes the last file operation back, also with the quick search open. In a text
+        // field it stays the undo of the text.
+        if event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
+           event.charactersIgnoringModifiers?.lowercased() == "z", !(win.firstResponder is NSTextView) {
+            vm.undoLast()
+            lastHandledTimestamp = event.timestamp
+            return true
         }
 
         // 4. If Quick Filter (Cmd+S) is open: allow navigation and F-keys to work, while text keys go to the filter field

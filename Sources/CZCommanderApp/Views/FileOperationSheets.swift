@@ -244,8 +244,16 @@ public struct MkDirSheetView: View {
                         }
                         return
                     }
+                    var made: [String] = []
+                    defer {
+                        if !made.isEmpty {
+                            let what = made.count == 1 ? "\"\((made[0] as NSString).lastPathComponent)\"" : "\(made.count) folders"
+                            viewModel.recordUndo(UndoRecord(title: "New folder " + what, steps: made.map { .removeEmptyFolder($0) }))
+                        }
+                    }
                     do {
-                        let created = try FileSystemEngine.createDirectories(expression: folderExpression, in: baseDir)
+                        let created = try FileSystemEngine.createDirectories(expression: folderExpression, in: baseDir,
+                                                                             didCreate: { made.append($0) })
                         let firstName = created.first.map { ($0 as NSString).lastPathComponent }
                         viewModel.activePanel.reload(selectingItemNamed: firstName)
                         viewModel.inactivePanel.reload()

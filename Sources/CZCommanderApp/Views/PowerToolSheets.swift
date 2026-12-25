@@ -8,6 +8,8 @@ public struct MultiRenameToolSheetView: View {
     @State private var currentItems: [FileItem]
     @State private var config = MultiRenameConfig()
     @State private var lastBatchRecord: MultiRenameBatchRecord? = nil
+    /// The same batch on the Cmd+Z list.
+    @State private var lastUndoID: UUID?
     @State private var statusMessage: String = ""
     private func dismiss() { CommanderDialog.close(viewModel) }
 
@@ -181,6 +183,7 @@ public struct MultiRenameToolSheetView: View {
                     guard let batch = lastBatchRecord else { return }
                     do {
                         try MultiRenameEngine.undoRename(batch: batch)
+                        if let id = lastUndoID { viewModel.forgetUndo(id) }
                         lastBatchRecord = nil
                         // The list follows the files back to their old names.
                         currentItems = Self.refreshed(currentItems, renamedFrom: batch.operations.map { ($0.1, $0.0) })
@@ -203,6 +206,12 @@ public struct MultiRenameToolSheetView: View {
                         let rows = previewRows
                         let batch = try MultiRenameEngine.executeRename(previewRows: rows)
                         lastBatchRecord = batch
+                        if !batch.operations.isEmpty {
+                            let record = UndoRecord(title: "Rename \(batch.operations.count) file(s)",
+                                                    steps: [.renameBatch(batch.operations.map { (old: $0.0, new: $0.1) })])
+                            viewModel.recordUndo(record)
+                            lastUndoID = record.id
+                        }
                         statusMessage = "Renamed \(batch.operations.count) file(s)!"
                         viewModel.leftPanel.reload()
                         viewModel.rightPanel.reload()

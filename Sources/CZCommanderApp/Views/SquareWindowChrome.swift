@@ -41,6 +41,7 @@ enum MainWindowController {
                         FileOperationManager.shared.copy(sources, to: destination, options: options, background: true)
                     }
                 }
+                viewModel.undoHandler = { FileOperationManager.shared.undo($0) }
                 // Snapshot / benchmark runs must not overwrite the user's settings.
                 let env = ProcessInfo.processInfo.environment
                 if env["CZ_SNAPSHOT_DIR"] == nil || env["CZ_CONFIG_PATH"] != nil {

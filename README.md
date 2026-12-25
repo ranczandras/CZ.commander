@@ -119,6 +119,7 @@ Settings and tabs are stored in `~/Library/Application Support/CZ.commander/conf
 - `F5` copy, `F6` move: target masks (`*.bak`), overwrite rules, CRC32 verification, background queue.
 - `F7` new folder: several at once (`a|b|c`), nested paths, date / time templates.
 - `F8` delete to Trash with a confirmation dialog; `Shift+F8` deletes permanently.
+- `Cmd+Z` undoes copy, move, rename, multi-rename, new folder and delete to Trash (the last 50 operations of the session). Undo never overwrites and never deletes for good: copies go to the Trash, moved files go back only when their old place is free.
 
 ### Power tools
 - **Multi-Rename** (`Cmd+M`): `[N]`, `[N1-5]`, `[E]`, `[C]`, `[YMD]`, `[hms]` masks, search & replace (incl. regex), case conversion, counters, live preview with conflict check, undo, presets.

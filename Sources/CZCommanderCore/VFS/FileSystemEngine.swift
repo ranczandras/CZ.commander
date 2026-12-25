@@ -493,7 +493,8 @@ public enum FileSystemEngine {
     public static func createDirectories(
         expression: String,
         in baseDirectory: String,
-        referenceDate: Date = Date()
+        referenceDate: Date = Date(),
+        didCreate: ((String) -> Void)? = nil
     ) throws -> [String] {
         let cal = Calendar.current
         let comps = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: referenceDate)
@@ -528,7 +529,14 @@ public enum FileSystemEngine {
             } else {
                 fullPath = (baseDirectory as NSString).appendingPathComponent(part)
             }
+            var missing: [String] = []
+            var folder = (fullPath as NSString).standardizingPath
+            while folder.count > 1, !fm.fileExists(atPath: folder) {
+                missing.append(folder)
+                folder = (folder as NSString).deletingLastPathComponent
+            }
             try fm.createDirectory(atPath: fullPath, withIntermediateDirectories: true)
+            missing.reversed().forEach { didCreate?($0) }
             created.append(fullPath)
         }
         return created
@@ -539,7 +547,8 @@ public enum FileSystemEngine {
     public static func deleteItems(
         atPaths paths: [String],
         moveToTrash: Bool,
-        secureWipe: Bool = false
+        secureWipe: Bool = false,
+        didTrash: ((_ original: String, _ trashed: String) -> Void)? = nil
     ) throws {
         let fm = FileManager.default
         for path in paths {
@@ -548,7 +557,9 @@ public enum FileSystemEngine {
             if moveToTrash && !secureWipe {
                 // No silent fallback to a permanent delete: the user asked for the Trash.
                 do {
-                    try fm.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: nil)
+                    var trashed: NSURL?
+                    try fm.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: &trashed)
+                    if let place = trashed?.path { didTrash?(path, place) }
                 } catch {
                     throw NSError(domain: "CZCommander", code: 1, userInfo: [NSLocalizedDescriptionKey:
                         "\"\((path as NSString).lastPathComponent)\" cannot be moved to the Trash here (\(error.localizedDescription)). Use Shift+F8 to delete it permanently."])

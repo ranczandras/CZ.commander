@@ -202,6 +202,7 @@ public enum TransferEngine {
         isMove: Bool,
         options: FileOperationOptions = FileOperationOptions(),
         control: TransferControl? = nil,
+        journal: TransferJournal? = nil,
         progress: ((FileOperationProgress) -> Void)? = nil
     ) throws -> [String] {
         let fm = FileManager.default
@@ -212,7 +213,6 @@ public enum TransferEngine {
         let destDevice = device(of: destDir)
 
         // 1. Decide per top-level item: same-volume move = rename, everything else = copy.
-        struct Top { let src: String; var dst: String; let rename: Bool }
         var tops: [Top] = []
         var created: [String] = []
         // A folder cannot go into itself or one of its own subfolders (it would copy forever).
@@ -239,7 +239,37 @@ public enum TransferEngine {
             if rename && isDirectory(src) && isDirectory(dst) && !isSameItem(src, dst) { rename = false }
             tops.append(Top(src: src, dst: dst, rename: rename))
         }
+        created += try run(tops, tuningPaths: [destDir] + sources.prefix(1), isMove: isMove, options: options,
+                           control: control, journal: journal, reporter: reporter)
+        return created
+    }
 
+    private struct Top { let src: String; var dst: String; let rename: Bool }
+
+    /// Undo of a move between drives: every item goes back to exactly its old path. Nothing is
+    /// overwritten; when it fails or is cancelled, what had arrived goes to the Trash and the
+    /// items stay where they are.
+    static func moveBack(_ pairs: [(current: String, original: String)], control: TransferControl?,
+                         progress: ((FileOperationProgress) -> Void)?) throws {
+        let journal = TransferJournal()
+        do {
+            _ = try run(pairs.map { Top(src: $0.current, dst: $0.original, rename: false) },
+                        tuningPaths: pairs.first.map { [$0.current, ($0.original as NSString).deletingLastPathComponent] } ?? [],
+                        isMove: true, options: FileOperationOptions(overwritePolicy: .autoRenameSource),
+                        control: control, journal: journal, reporter: TransferReporter(handler: progress))
+        } catch {
+            if !journal.removalStarted {
+                for item in journal.created where UndoEngine.exists(item.dst) {
+                    try? FileSystemEngine.deleteItems(atPaths: [item.dst], moveToTrash: true)
+                }
+            }
+            throw error
+        }
+    }
+
+    private static func run(_ tops: [Top], tuningPaths: [String], isMove: Bool, options: FileOperationOptions,
+                            control: TransferControl?, journal: TransferJournal?, reporter: TransferReporter) throws -> [String] {
+        var created: [String] = []
         // 2. Count what has to be copied (TC shows totals before it starts).
         reporter.progress.isScanning = true
         reporter.progress.totalFiles = 0
@@ -256,7 +286,7 @@ public enum TransferEngine {
         // 3. Run. A move across volumes copies everything first; the originals are removed only
         // after the whole job went through (cancel or an error leaves every source in place).
         let ledger = MoveLedger()
-        let tuning = SmallFilePool.tuning(paths: [destDir] + sources.prefix(1))
+        let tuning = SmallFilePool.tuning(paths: tuningPaths)
         let pool = SmallFilePool(workers: tuning.workers, sizeLimit: tuning.sizeLimit, options: options,
                                  control: control, reporter: reporter, ledger: isMove ? ledger : nil)
         defer { pool.close() }
@@ -267,18 +297,19 @@ public enum TransferEngine {
             try checkpoint(control, reporter)
             if top.rename {
                 try pool.drain()
-                if let final = try renameTop(src: top.src, dst: top.dst, options: options, reporter: reporter, reporterControl: control) {
+                if let final = try renameTop(src: top.src, dst: top.dst, options: options, reporter: reporter, reporterControl: control, journal: journal) {
                     created.append(final)
                 }
                 continue
             }
             if let final = try copyTree(src: top.src, dst: top.dst, isMove: isMove, options: options,
-                                        control: control, reporter: reporter, ledger: ledger, pool: pool) {
+                                        control: control, reporter: reporter, ledger: ledger, pool: pool, journal: journal) {
                 created.append(final)
             }
         }
         try pool.drain()
         if isMove && (!ledger.files.isEmpty || !ledger.directories.isEmpty) {
+            journal?.removalStarted = true
             reporter.progress.currentFileName = "Removing the originals…"
             reporter.progress.currentSourcePath = ""
             reporter.progress.currentDestinationPath = ""
@@ -288,6 +319,7 @@ public enum TransferEngine {
             }
             // Deepest first; a folder that still holds skipped files stays.
             for dir in ledger.directories { rmdir(dir) }
+            journal?.removalFinished = true
         }
         reporter.progress.currentFileName = ""
         reporter.progress.currentSourcePath = ""
@@ -326,16 +358,20 @@ public enum TransferEngine {
     // MARK: Rename (same-volume move)
 
     static func renameTop(src: String, dst: String, options: FileOperationOptions, reporter: TransferReporter,
-                          reporterControl: TransferControl? = nil) throws -> String? {
+                          reporterControl: TransferControl? = nil, journal: TransferJournal? = nil) throws -> String? {
         reporter.progress.currentFileName = (src as NSString).lastPathComponent
         reporter.progress.currentSourcePath = src
         reporter.progress.currentDestinationPath = dst
         reporter.emit()
+        func note(_ target: String) {
+            journal?.created.append(.init(src: src, dst: target, isDirectory: isDirectory(target), size: 0, modified: nil, renamed: true))
+        }
         // Only the spelling changes (letter case on a case-insensitive volume, Unicode form): the
         // "existing target" is the source itself. rename(2) handles that; the conflict logic would
         // delete the source.
         if isSameItem(src, dst) {
             if Darwin.rename(src, dst) != 0 { throw posixError(errno, "Renaming \((src as NSString).lastPathComponent) failed") }
+            note(dst)
             reporter.progress.processedFiles += 1
             reporter.emit()
             return dst
@@ -353,6 +389,8 @@ public enum TransferEngine {
             throw error
         }
         resolved.commit()
+        note(resolved.path)
+        journal?.note(resolved)
         reporter.progress.processedFiles += 1
         reporter.emit()
         return resolved.path
@@ -372,7 +410,7 @@ public enum TransferEngine {
     static func copyTree(src: String, dst: String, isMove: Bool, options: FileOperationOptions,
                          control: TransferControl?, reporter: TransferReporter,
                          ledger: MoveLedger = MoveLedger(), pool: SmallFilePool? = nil,
-                         folder: SmallFilePool.Folder? = nil) throws -> String? {
+                         folder: SmallFilePool.Folder? = nil, journal: TransferJournal? = nil) throws -> String? {
         // Show what comes next even while paused.
         reporter.progress.currentFileName = (src as NSString).lastPathComponent
         reporter.progress.currentSourcePath = src
@@ -404,10 +442,17 @@ public enum TransferEngine {
         }
 
         let target = resolved.path
+        journal?.note(resolved)
         if isDir {
             let fm = FileManager.default
+            // What goes into a new folder is undone with that folder: no entries of its own.
+            var inner = journal
             if !isDirectory(target) {
                 try fm.createDirectory(atPath: target, withIntermediateDirectories: false)
+                journal?.created.append(.init(src: src, dst: target, isDirectory: true, size: 0, modified: nil, renamed: false))
+                inner = nil
+            } else {
+                journal?.mergedSources.append(src)
             }
             // An unreadable folder is an error, never an "empty" copy (a move would then delete it).
             let node = try pool?.folder(src: src, dst: target, parent: folder)
@@ -415,7 +460,7 @@ public enum TransferEngine {
             for child in children {
                 _ = try copyTree(src: (src as NSString).appendingPathComponent(child),
                                  dst: (target as NSString).appendingPathComponent(child),
-                                 isMove: isMove, options: options, control: control, reporter: reporter, ledger: ledger, pool: pool, folder: node)
+                                 isMove: isMove, options: options, control: control, reporter: reporter, ledger: ledger, pool: pool, folder: node, journal: inner)
             }
             // Folder metadata last, so the copied children do not change its dates again.
             if let pool, let node {
@@ -425,6 +470,12 @@ public enum TransferEngine {
             }
             if isMove { ledger.directories.append(src) }
             return target
+        }
+
+        // Overwritten files are not listed: their old content is gone, removing the new one helps nobody.
+        if !resolved.replaced {
+            journal?.created.append(.init(src: src, dst: target, isDirectory: false, size: Int64(st.st_size),
+                                          modified: options.preserveTimestamps ? TimeInterval(st.st_mtimespec.tv_sec) : nil, renamed: false))
         }
 
         let kind = st.st_mode & S_IFMT
@@ -469,6 +520,10 @@ public enum TransferEngine {
         var backup: String? = nil
         /// BSD flags (locked, hidden) of the replaced file, put back when it is restored.
         var flags: UInt32 = 0
+        /// An existing file was here and is overwritten.
+        var replaced = false
+        /// The existing file kept its content under this new name.
+        var movedAside: String? = nil
 
         func commit() {
             if let backup { try? FileSystemEngine.removeExistingUnlockingIfNeeded(atPath: backup) }
@@ -514,18 +569,19 @@ public enum TransferEngine {
         case .renameCopy:
             return ResolvedTarget(path: FileSystemEngine.uniqueFilePath(for: dst))
         case .renameExisting:
-            try FileManager.default.moveItem(atPath: dst, toPath: FileSystemEngine.uniqueFilePath(for: dst))
-            return ResolvedTarget(path: dst)
+            let aside = FileSystemEngine.uniqueFilePath(for: dst)
+            try FileManager.default.moveItem(atPath: dst, toPath: aside)
+            return ResolvedTarget(path: dst, movedAside: aside)
         case .overwrite:
             // Keep the old file until the new one is complete.
             let dir = (dst as NSString).deletingLastPathComponent
             let backup = (dir as NSString).appendingPathComponent(".czbackup-\(UUID().uuidString)-" + (dst as NSString).lastPathComponent)
             lchflags(dst, 0)
             if Darwin.rename(dst, backup) == 0 {
-                return ResolvedTarget(path: dst, backup: backup, flags: UInt32(dstStat.st_flags))
+                return ResolvedTarget(path: dst, backup: backup, flags: UInt32(dstStat.st_flags), replaced: true)
             }
             try FileSystemEngine.removeExistingUnlockingIfNeeded(atPath: dst)
-            return ResolvedTarget(path: dst)
+            return ResolvedTarget(path: dst, replaced: true)
         }
     }
 

@@ -1661,6 +1661,8 @@ public final class CommanderViewModel: ObservableObject {
         let newFullPath = (dir as NSString).appendingPathComponent(newName)
         do {
             try FileManager.default.moveItem(atPath: item.fullPath, toPath: newFullPath)
+            recordUndo(UndoRecord(title: "Rename \"\(item.name)\" to \"\(newName)\"",
+                                  steps: [.moveBack(current: newFullPath, original: item.fullPath)]))
             renamePanel.reload(selectingItemNamed: newName)
             otherPanel.reload()
         } catch {
@@ -1734,11 +1736,21 @@ public final class CommanderViewModel: ObservableObject {
             return
         }
 
+        var trashed: [UndoStep] = []
+        defer {
+            if !trashed.isEmpty {
+                recordUndo(UndoRecord(title: "Delete " + Self.countText(items.map(\.name)), steps: trashed))
+            } else if permanent || secureWipe {
+                // Otherwise Cmd+Z would silently take back something older instead.
+                recordUndo(UndoRecord(title: "Permanent delete of " + Self.countText(items.map(\.name)), steps: []))
+            }
+        }
         do {
             try FileSystemEngine.deleteItems(
                 atPaths: items.map { $0.fullPath },
                 moveToTrash: !permanent,
-                secureWipe: secureWipe
+                secureWipe: secureWipe,
+                didTrash: { trashed.append(.restoreFromTrash(trashed: $1, original: $0)) }
             )
             activePanel.clearSelection()
             activePanel.reload()
@@ -1908,6 +1920,47 @@ public final class CommanderViewModel: ObservableObject {
             ? activePanel.displayedItems.filter { !$0.isParentDirectoryEntry }
             : activePanel.selectedItemsOnly
         activeSheet = .exportFileList(items: items, directoryPath: activePanel.currentPath)
+    }
+
+    // MARK: - Undo (Cmd+Z)
+
+    /// Operations of this session that can be taken back, newest last.
+    @Published public private(set) var undoRecords: [UndoRecord] = []
+
+    /// Set by the app: takes one record back in the background, like the other file operations.
+    public var undoHandler: ((UndoRecord) -> Void)?
+
+    public func recordUndo(_ record: UndoRecord) {
+        undoRecords.append(record)
+        if undoRecords.count > 50 { undoRecords.removeFirst(undoRecords.count - 50) }
+    }
+
+    public func forgetUndo(_ id: UUID) {
+        undoRecords.removeAll { $0.id == id }
+    }
+
+    public var undoMenuTitle: String {
+        guard let title = undoRecords.last?.title else { return "Undo (Cmd+Z)" }
+        return "Undo " + (title.count > 60 ? title.prefix(59) + "…" : title) + " (Cmd+Z)"
+    }
+
+    public func undoLast() {
+        guard let record = undoRecords.last else {
+            statusBannerMessage = "Nothing to undo"
+            return
+        }
+        if record.steps.isEmpty {
+            // Told once, then the operation before it is next.
+            undoRecords.removeLast()
+            statusBannerMessage = "\(record.title): \(record.note ?? "cannot be undone")"
+            return
+        }
+        undoHandler?(record)
+    }
+
+    /// "\"a.txt\"" or "3 items"
+    static func countText(_ names: [String]) -> String {
+        names.count == 1 ? "\"\(names[0])\"" : "\(names.count) items"
     }
 
     // MARK: - Background Transfer Queue

@@ -22,6 +22,8 @@ final class FileOperationManager: ObservableObject {
         case dropboxUpload(paths: [String], destination: DropboxLocation, options: FileOperationOptions, trashAfter: Bool)
         /// Inside Dropbox, done by the server.
         case dropboxServer(items: [DropboxEntry], destination: DropboxLocation, isMove: Bool)
+        /// Cmd+Z.
+        case undo(UndoRecord)
     }
 
     struct Job: Identifiable {
@@ -101,6 +103,18 @@ final class FileOperationManager: ObservableObject {
               background: Bool = false) {
         enqueue(Job(kind: .move(sources: sources, destination: destination, options: options),
                     title: "Move " + Self.countText(sources) + " to " + Self.short(destination)), background: background)
+    }
+
+    /// Takes `record` back. One operation at a time: undoing while something is being copied
+    /// could pull files away from under it.
+    func undo(_ record: UndoRecord) {
+        let vm = viewModel ?? CommanderViewModel.shared
+        guard current == nil, queued.isEmpty, outcome == .running else {
+            vm.statusBannerMessage = "Undo is available when the running operation has finished"
+            return
+        }
+        vm.forgetUndo(record.id)
+        run(Job(kind: .undo(record), title: "Undo " + record.title), showDialog: record.copiesBetweenDrives)
     }
 
     func unpack(_ archives: [String], to destination: String, alwaysFolder: Bool) {
@@ -260,14 +274,16 @@ final class FileOperationManager: ObservableObject {
         let kind = job.kind
         Task.detached(priority: .userInitiated) {
             var result: Outcome = .finished
+            let journal = TransferJournal()
+            var undone: UndoResult?
             do {
                 switch kind {
                 case .copy(let sources, let destination, let options):
                     try TransferEngine.copyOrMove(sources: sources, to: destination, isMove: false, options: options,
-                                                  control: control, progress: report)
+                                                  control: control, journal: journal, progress: report)
                 case .move(let sources, let destination, let options):
                     try TransferEngine.copyOrMove(sources: sources, to: destination, isMove: true, options: options,
-                                                  control: control, progress: report)
+                                                  control: control, journal: journal, progress: report)
                 case .unpack(let archives, let destination, let alwaysFolder, let password):
                     for archive in archives {
                         try ArchiveEngine.unpackArchive(archivePath: archive, toDirectory: destination,
@@ -303,6 +319,8 @@ final class FileOperationManager: ObservableObject {
                     }
                 case .dropboxServer(let items, let destination, let isMove):
                     try await DropboxTransfer.copyWithinDropbox(items, to: destination, isMove: isMove, control: control, progress: report)
+                case .undo(let record):
+                    undone = try UndoEngine.run(record, control: control, progress: report)
                 }
             } catch is TransferCancelledError {
                 result = .cancelled
@@ -312,12 +330,45 @@ final class FileOperationManager: ObservableObject {
                 result = .failed(error.localizedDescription)
             }
             let final = result
-            await MainActor.run { FileOperationManager.shared.finish(job, outcome: final) }
+            let undoOutcome = undone
+            await MainActor.run {
+                let m = FileOperationManager.shared
+                m.updateUndo(after: job, journal: journal)
+                m.finish(job, outcome: final, undone: undoOutcome)
+            }
         }
     }
 
-    private func finish(_ job: Job, outcome result: Outcome) {
+    /// Puts a finished (or stopped halfway) copy / move on the Cmd+Z list.
+    private func updateUndo(after job: Job, journal: TransferJournal) {
+        let vm = viewModel ?? CommanderViewModel.shared
+        let isMove: Bool
+        switch job.kind {
+        case .copy: isMove = false
+        case .move: isMove = true
+        default: return
+        }
+        if let record = UndoRecord(title: job.title, journal: journal, isMove: isMove) { vm.recordUndo(record) }
+    }
+
+    /// Returns what the dialog has to show: items that were left alone, or nil.
+    private func undoReport(_ record: UndoRecord, _ undone: UndoResult?) -> String? {
+        let vm = viewModel ?? CommanderViewModel.shared
+        guard let undone else {
+            vm.recordUndo(record)  // cancelled or failed before anything changed: try again later
+            return nil
+        }
+        var lines = undone.problems
+        if let note = record.note { lines.append(note) }
+        guard !lines.isEmpty else { return nil }
+        let shown = lines.prefix(8).joined(separator: "\n") + (lines.count > 8 ? "\n… and \(lines.count - 8) more" : "")
+        return "\(undone.undone) item(s) undone. Left as they are:\n" + shown
+    }
+
+    private func finish(_ job: Job, outcome jobResult: Outcome, undone: UndoResult? = nil) {
         guard current?.id == job.id else { return }
+        var result = jobResult
+        if case .undo(let record) = job.kind, let text = undoReport(record, undone) { result = .failed(text) }
         job.onFinish?(result)
         let vm = viewModel ?? CommanderViewModel.shared
         vm.activePanel.activeTab.selectedItemIDs.removeAll()
@@ -339,6 +390,10 @@ final class FileOperationManager: ObservableObject {
         case .cancelled:
             vm.statusBannerMessage = job.title + ": cancelled"
         case .finished, .running:
+            if case .undo = job.kind {
+                vm.statusBannerMessage = job.title + ": done"
+                break
+            }
             let p = progress
             let copied = max(0, p.processedFiles - p.skippedFiles)
             vm.statusBannerMessage = job.title + ": done – \(copied) file(s) copied"
