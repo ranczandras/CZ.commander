@@ -17,6 +17,16 @@ jobs:
           CZ_PICTURES: ${{ github.workspace }}\pictures
       - name: Publish
         run: dotnet publish windows/App/CZCommander.csproj -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o out
+      - name: The program starts and stays open
+        shell: pwsh
+        run: |
+          $p = Start-Process "out\CZ.commander.exe" -PassThru
+          Start-Sleep 8
+          $p.Refresh()
+          if ($p.HasExited) { throw "It ended with code $($p.ExitCode)" }
+          "Window: '$($p.MainWindowTitle)', memory: $([int]($p.WorkingSet64 / 1MB)) MB, file: $([int]((Get-Item out\CZ.commander.exe).Length / 1MB)) MB"
+          if ($p.MainWindowTitle -ne "CZ.commander") { throw "No window" }
+          $p.Kill()
       - uses: actions/upload-artifact@v7
         if: always()
         with:
