@@ -430,64 +430,64 @@ private func TC_IOHIDSetCFTypeParameter(_ handle: io_connect_t, _ key: CFString,
 @_silgen_name("IOHIDCopyCFTypeParameter")
 private func TC_IOHIDCopyCFTypeParameter(_ handle: io_connect_t, _ key: CFString, _ parameter: UnsafeMutablePointer<CFTypeRef?>) -> kern_return_t
 
-public final class MacFunctionKeyModeController: @unchecked Sendable {
+@MainActor
+public final class MacFunctionKeyModeController {
     public static let shared = MacFunctionKeyModeController()
 
-    private var savedUserMode: Int = 0
-    private var isOverridden: Bool = false
-    public var autoEnableStandardFKeys: Bool = true
+    private let keys = FunctionKeySwitch(read: { mode(set: nil) }, write: { _ = mode(set: $0) }, userWantsStandardKeys: {
+        CFPreferencesCopyValue("com.apple.keyboard.fnState" as CFString, kCFPreferencesAnyApplication,
+                               kCFPreferencesCurrentUser, kCFPreferencesAnyHost) as? Bool ?? false
+    })
+    private var quitSignals: [DispatchSourceSignal] = []
 
-    private init() {
-        // Ensure we restore system HIDFKeyMode even on SIGTERM / SIGINT
-        signal(SIGTERM) { _ in
-            MacFunctionKeyModeController.shared.restoreSystemFunctionKeyMode()
-            exit(0)
-        }
-        signal(SIGINT) { _ in
-            MacFunctionKeyModeController.shared.restoreSystemFunctionKeyMode()
-            exit(0)
-        }
+    /// Reads the keyboard's mode, or changes it first.
+    private nonisolated static func mode(set new: Int?) -> Int? {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"))
+        guard service != 0 else { return nil }
+        defer { IOObjectRelease(service) }
+        var connect: io_connect_t = 0
+        guard IOServiceOpen(service, mach_task_self_, 1, &connect) == KERN_SUCCESS else { return nil }
+        defer { IOServiceClose(connect) }
+        if let new { _ = TC_IOHIDSetCFTypeParameter(connect, "HIDFKeyMode" as CFString, NSNumber(value: new)) }
+        var ref: CFTypeRef?
+        guard TC_IOHIDCopyCFTypeParameter(connect, "HIDFKeyMode" as CFString, &ref) == KERN_SUCCESS else { return nil }
+        return (ref as? NSNumber)?.intValue
     }
 
-    public func enableStandardFunctionKeysForApp() {
-        guard autoEnableStandardFKeys, !isOverridden else { return }
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"))
-        guard service != 0 else { return }
-        defer { IOObjectRelease(service) }
-
-        var connect: io_connect_t = 0
-        guard IOServiceOpen(service, mach_task_self_, 1, &connect) == KERN_SUCCESS else { return }
-        defer { IOServiceClose(connect) }
-
-        if !isOverridden {
-            var ref: CFTypeRef? = nil
-            if TC_IOHIDCopyCFTypeParameter(connect, "HIDFKeyMode" as CFString, &ref) == KERN_SUCCESS,
-               let num = ref as? NSNumber {
-                savedUserMode = num.intValue
-            } else {
-                savedUserMode = 0
+    /// Follows which app is in front, from now on. This is the only place that switches the keys.
+    func start() {
+        let center = NSWorkspace.shared.notificationCenter
+        // Also covers what the app itself is not told, such as the login window over a locked screen.
+        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.sessionDidResignActiveNotification,
+                     NSWorkspace.sessionDidBecomeActiveNotification] {
+            center.addObserver(forName: name, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { MacFunctionKeyModeController.shared.update() }
             }
         }
-
-        if savedUserMode != 1 {
-            _ = TC_IOHIDSetCFTypeParameter(connect, "HIDFKeyMode" as CFString, NSNumber(value: 1))
-            isOverridden = true
+        // Also put back when the app is told to stop from outside.
+        for number in [SIGTERM, SIGINT] {
+            signal(number, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+            source.setEventHandler {
+                MainActor.assumeIsolated { MacFunctionKeyModeController.shared.leave() }
+                exit(0)
+            }
+            source.resume()
+            quitSignals.append(source)
         }
+        update()
     }
 
-    public func restoreSystemFunctionKeyMode() {
-        guard isOverridden else { return }
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"))
-        guard service != 0 else { return }
-        defer { IOObjectRelease(service) }
-
-        var connect: io_connect_t = 0
-        guard IOServiceOpen(service, mach_task_self_, 1, &connect) == KERN_SUCCESS else { return }
-        defer { IOServiceClose(connect) }
-
-        _ = TC_IOHIDSetCFTypeParameter(connect, "HIDFKeyMode" as CFString, NSNumber(value: savedUserMode))
-        isOverridden = false
+    func update() {
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        keys.update(appIsActive: NSApp.isActive && (front == nil || front == ProcessInfo.processInfo.processIdentifier))
     }
+
+    /// The app is on its way out of the front, or quits.
+    func leave() { keys.update(appIsActive: false) }
+
+    /// The app has just come to the front (the workspace may still name the app before it).
+    func enter() { keys.update(appIsActive: true) }
 }
 
 @MainActor
@@ -496,7 +496,7 @@ public final class CommanderAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.regular)
         MainWindowController.show()
         NSApp.activate(ignoringOtherApps: true)
-        MacFunctionKeyModeController.shared.enableStandardFunctionKeysForApp()
+        MacFunctionKeyModeController.shared.start()
         CommanderKeyboardRouter.shared.installMonitorsIfNeeded()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
             CommanderKeyboardRouter.shared.focusKeyCaptureView()
@@ -758,18 +758,18 @@ public final class CommanderAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationDidBecomeActive(_ notification: Notification) {
-        MacFunctionKeyModeController.shared.enableStandardFunctionKeysForApp()
+        MacFunctionKeyModeController.shared.enter()
         CommanderKeyboardRouter.shared.focusKeyCaptureView()
         UpdateChecker.shared.checkIfStale()
     }
 
     public func applicationWillResignActive(_ notification: Notification) {
-        MacFunctionKeyModeController.shared.restoreSystemFunctionKeyMode()
+        MacFunctionKeyModeController.shared.leave()
         CommanderViewModel.shared.autosaveNow()
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
-        MacFunctionKeyModeController.shared.restoreSystemFunctionKeyMode()
+        MacFunctionKeyModeController.shared.leave()
         CommanderViewModel.shared.autosaveNow()
     }
 }
@@ -785,7 +785,6 @@ public final class CommanderKeyboardRouter {
 
     public func installMonitorsIfNeeded() {
         guard keyMonitor == nil else { return }
-        MacFunctionKeyModeController.shared.enableStandardFunctionKeysForApp()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
             guard let self = self else { return event }
             if self.processEvent(event) {
@@ -796,7 +795,6 @@ public final class CommanderKeyboardRouter {
     }
 
     public func focusKeyCaptureView() {
-        MacFunctionKeyModeController.shared.enableStandardFunctionKeysForApp()
         let vm = viewModel ?? CommanderViewModel.shared
         guard vm.activeSheet == nil,
               !vm.leftPanel.isEditingPath,

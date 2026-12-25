@@ -111,7 +111,7 @@ Settings and tabs are stored in `~/Library/Application Support/CZ.commander/conf
 - Slow double click (a second click on the focused item) renames it in place, directly on the file name; `Shift+F6` does the same. Enter saves, Esc cancels.
 - `Enter` opens folders, files and archives (`.zip`, `.tar`, `.tar.gz`, `.tar.bz2`, `.tar.xz`, `.7z`, `.iso`) as virtual folders; `Backspace` goes up and keeps the cursor on the folder you came from.
 - `Space` selects and calculates folder sizes, `Alt+Shift+Enter` sizes every folder, `Insert` selects and moves down, `+` / `-` select / deselect by mask, `*` inverts, `/` restores the previous selection, `Shift+F2` compares directories.
-- While the app is active it asks macOS for standard F1–F12 keys. Keyboards that handle Fn themselves (for example Logitech MX Keys) need their own Fn lock (`Fn+Esc`) or Logi Options+ settings.
+- F1–F12 work without Fn only while CZ.commander is in front; in every other app the keys do what they normally do (brightness, sound…). Keyboards that handle Fn themselves (for example Logitech MX Keys) need their own Fn lock (`Fn+Esc`) or Logi Options+ settings.
 
 ### Function keys
 - `F3` Lister: text (several encodings), binary, hex with search, and image / PDF viewer.
