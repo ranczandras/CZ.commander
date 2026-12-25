@@ -171,6 +171,12 @@ public struct MainCommanderWindowView: View {
             // Copy / move / unpack running in the background
             FileOperationIndicator(palette: palette)
 
+            if !viewModel.shelf.isEmpty {
+                quickToolButton(title: "Shelf (\(viewModel.shelf.count))", symbol: "tray.full", help: "Items collected to be copied or moved together") {
+                    ShelfWindowController.show(viewModel: viewModel)
+                }
+            }
+
             // Cleanup & Empty Trash
             quickToolButton(title: "Cleanup", symbol: "sparkles", help: "Find and delete junk: Trash, caches, logs, leftovers") {
                 viewModel.activeSheet = .cleanup
@@ -450,6 +456,10 @@ public struct MainCommanderWindowView: View {
             RemoteConnectionsSheetView(viewModel: viewModel)
         case .diskSpaceAnalyzer(let path):
             DiskSpaceAnalyzerSheetView(viewModel: viewModel, path: path)
+        case .commandPalette:
+            CommandPaletteView(viewModel: viewModel)
+        case .fileUsers(let paths):
+            FileUsersSheetView(viewModel: viewModel, paths: paths)
         case .backgroundTransferManager:
             BackgroundTransferManagerSheetView(viewModel: viewModel)
         case .selectGroupDialog(let isSelect):

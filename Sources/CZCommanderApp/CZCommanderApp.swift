@@ -171,6 +171,12 @@ public struct CZCommanderMainApp: App {
 
         // 3. Commands Menu
         CommandMenu("Commands") {
+            Button("Command Palette... (Cmd+K)") {
+                MainWindowController.show()
+                viewModel.activeSheet = .commandPalette
+            }
+            .keyboardShortcut("k", modifiers: [.command])
+
             Button("Search / Find Files... (Alt+F7 / Cmd+F)") {
                 viewModel.activeSheet = .findFiles(initialPath: viewModel.activePanel.currentPath)
             }
@@ -188,6 +194,19 @@ public struct CZCommanderMainApp: App {
                 viewModel.activeSheet = .diskSpaceAnalyzer(path: viewModel.activePanel.currentPath)
             }
             .keyboardShortcut("d", modifiers: [.command, .option])
+
+            Button("Which Program Uses It?...") {
+                viewModel.showFileUsers()
+            }
+
+            Button("Add to Shelf (Cmd+Shift+D)") {
+                viewModel.addSelectionToShelf()
+            }
+            .keyboardShortcut("d", modifiers: [.command, .shift])
+
+            Button("Show Shelf...") {
+                ShelfWindowController.show(viewModel: viewModel)
+            }
 
             Button("Calculate Occupied Space of All Subfolders") {
                 viewModel.activePanel.calculateAllDirectorySizes()
@@ -256,7 +275,6 @@ public struct CZCommanderMainApp: App {
             Button("FTP / SFTP Connect... (Cmd+Shift+F)") {
                 viewModel.activeSheet = .remoteConnections
             }
-            .keyboardShortcut("k", modifiers: [.command])
 
             Button("Disconnect Remote Session") {
                 viewModel.activePanel.navigateTo(path: FileManager.default.homeDirectoryForCurrentUser.path)
@@ -564,6 +582,12 @@ public final class CommanderAppDelegate: NSObject, NSApplicationDelegate {
             case "multiRename": vm.activeSheet = .multiRename(items: Array(vm.activePanel.displayedItems.filter { !$0.isParentDirectoryEntry }.prefix(5)))
             case "findFiles": vm.activeSheet = .findFiles(initialPath: path)
             case "settings": vm.activeSheet = .settings
+            case "palette": vm.activeSheet = .commandPalette
+            case "diskspace": vm.activeSheet = .diskSpaceAnalyzer(path: path)
+            case "users": vm.activeSheet = .fileUsers(paths: [path])
+            case "shelf":
+                vm.addToShelf(vm.activePanel.displayedItems.filter { !$0.isParentDirectoryEntry }.prefix(3).map(\.fullPath))
+                ShelfWindowController.show(viewModel: vm)
             case "youtube": YouTubeDownloaderWindowController.show(viewModel: vm)
             case "startup": StartupWindowController.show(viewModel: vm)
             case "fileop":

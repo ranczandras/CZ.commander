@@ -152,28 +152,36 @@ public struct DiskSpaceEntry: Identifiable, Hashable, Sendable {
     public let sizeBytes: Int64
     public let fileCount: Int
     public let percentageOfParent: Double
+    /// The biggest items inside a folder, largest first (for the map).
+    public var children: [DiskSpaceChild] = []
+}
+
+public struct DiskSpaceChild: Hashable, Sendable {
+    public let name: String
+    public let sizeBytes: Int64
 }
 
 public enum DiskSpaceAnalyzerEngine {
-    public static func analyzeDirectory(at path: String) throws -> (totalBytes: Int64, entries: [DiskSpaceEntry]) {
+    public static func analyzeDirectory(at path: String, shouldStop: () -> Bool = { false }) throws -> (totalBytes: Int64, entries: [DiskSpaceEntry]) {
         let items = try FileSystemEngine.listDirectory(at: path, showHidden: true, includeParentEntry: false)
-        var rawResults: [(FileItem, Int64, Int)] = []
+        var rawResults: [(FileItem, Int64, Int, [DiskSpaceChild])] = []
         var grandTotal: Int64 = 0
 
         for item in items {
+            if shouldStop() { throw CancellationError() }
             if item.isDirectory && !item.isSymlink {
-                let (dirSize, count) = calculateDirSizeAndCount(at: item.fullPath)
-                rawResults.append((item, dirSize, count))
+                let (dirSize, count, children) = calculateDirSizeAndCount(at: item.fullPath, shouldStop: shouldStop)
+                rawResults.append((item, dirSize, count, children))
                 grandTotal += dirSize
             } else {
-                rawResults.append((item, item.size, 1))
+                rawResults.append((item, item.size, 1, []))
                 grandTotal += item.size
             }
         }
 
         let sorted = rawResults.sorted { $0.1 > $1.1 }
         let denom = max(1.0, Double(grandTotal))
-        let entries = sorted.map { (item, bytes, count) in
+        let entries = sorted.map { (item, bytes, count, children) in
             DiskSpaceEntry(
                 id: item.fullPath,
                 name: item.name,
@@ -181,28 +189,45 @@ public enum DiskSpaceAnalyzerEngine {
                 isDirectory: item.isDirectory,
                 sizeBytes: bytes,
                 fileCount: count,
-                percentageOfParent: (Double(bytes) / denom) * 100.0
+                percentageOfParent: (Double(bytes) / denom) * 100.0,
+                children: children
             )
         }
 
         return (grandTotal, entries)
     }
 
-    private static func calculateDirSizeAndCount(at path: String) -> (Int64, Int) {
-        guard let cStr = strdup(path) else { return (0, 0) }
+    private static func calculateDirSizeAndCount(at path: String, shouldStop: () -> Bool) -> (Int64, Int, [DiskSpaceChild]) {
+        guard let cStr = strdup(path) else { return (0, 0, []) }
         defer { free(cStr) }
         var paths: [UnsafeMutablePointer<CChar>?] = [cStr, nil]
-        guard let fts = fts_open(&paths, FTS_PHYSICAL | FTS_NOCHDIR, nil) else { return (0, 0) }
+        guard let fts = fts_open(&paths, FTS_PHYSICAL | FTS_NOCHDIR, nil) else { return (0, 0, []) }
         defer { fts_close(fts) }
 
         var total: Int64 = 0
         var count = 0
+        var seen = 0
+        var children: [DiskSpaceChild] = []
+        var childName = ""
+        var childStart: Int64 = 0
+        func finishChild() {
+            if !childName.isEmpty, total > childStart { children.append(DiskSpaceChild(name: childName, sizeBytes: total - childStart)) }
+        }
         while let entry = fts_read(fts) {
+            seen += 1
+            if seen % 2000 == 0 && shouldStop() { break }
+            // Items directly in the folder come one after the other, each with all of its content.
+            if entry.pointee.fts_level == 1, Int32(entry.pointee.fts_info) != FTS_DP {
+                finishChild()
+                childName = (String(cString: entry.pointee.fts_path) as NSString).lastPathComponent
+                childStart = total
+            }
             if Int32(entry.pointee.fts_info) == FTS_F, let st = entry.pointee.fts_statp {
                 total += Int64(st.pointee.st_size)
                 count += 1
             }
         }
-        return (total, count)
+        finishChild()
+        return (total, count, Array(children.sorted { $0.sizeBytes > $1.sizeBytes }.prefix(40)))
     }
 }

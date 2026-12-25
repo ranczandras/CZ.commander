@@ -293,6 +293,8 @@ public final class PanelController: ObservableObject {
     @Published public var inlineRenameText: String = ""
     @Published public var thumbnailSize: Double = 96.0
     private var sizeCalculationTasks: [String: Task<Void, Never>] = [:]
+    /// Told about every folder the user goes to (command palette).
+    var folderVisited: ((String) -> Void)?
 
     public var showHiddenFiles: Bool = false {
         didSet { reload() }
@@ -385,10 +387,87 @@ public final class PanelController: ObservableObject {
         displayedItems.filter { !$0.isParentDirectoryEntry && selectedItemIDs.contains($0.id) }
     }
 
+    // MARK: - Changes made by other programs
+
+    /// Set by the app (tests list folders themselves).
+    public static var followsFolderChanges = false
+    private var watcher: FolderWatcher?
+    private var changePending = false
+    private var changeCheckRunning = false
+
+    fileprivate func watchCurrentFolder() {
+        guard Self.followsFolderChanges else { return }
+        var folder: String?
+        if case .localDirectory(let path) = activeTab.vfsMode, activeTab.viewMode != .branchView { folder = path }
+        if watcher == nil {
+            watcher = FolderWatcher { [weak self] path in
+                Task { @MainActor [weak self] in self?.folderChanged(path) }
+            }
+        }
+        watcher?.watch(folder)
+    }
+
+    private func folderChanged(_ path: String) {
+        guard case .localDirectory(let shown) = activeTab.vfsMode, shown == path else { return }
+        changePending = true
+        checkFolderChange()
+    }
+
+    /// Reads the folder in the background and shows what is different. Changes that come faster
+    /// than the folder can be read are taken together.
+    private func checkFolderChange() {
+        guard changePending, !changeCheckRunning, case .localDirectory(let path) = activeTab.vfsMode else { return }
+        changePending = false
+        changeCheckRunning = true
+        let hidden = showHiddenFiles
+        Task { [weak self] in
+            let began = ProcessInfo.processInfo.systemUptime
+            let items = await Task.detached(priority: .utility) {
+                try? FileSystemEngine.listDirectory(at: path, showHidden: hidden, includeParentEntry: true)
+            }.value
+            let took = ProcessInfo.processInfo.systemUptime - began
+            if let items { self?.applyFolderChange(items, of: path, hidden: hidden) }
+            // At most a third of the time goes into reading, however busy the folder is.
+            try? await Task.sleep(nanoseconds: UInt64(max(0.5, took * 2) * 1_000_000_000))
+            self?.changeCheckRunning = false
+            self?.checkFolderChange()
+        }
+    }
+
+    /// Shows a new listing without moving the view: cursor, selection, sizes and scroll stay.
+    func applyFolderChange(_ items: [FileItem], of path: String, hidden: Bool) {
+        guard case .localDirectory(let shown) = activeTab.vfsMode, shown == path, hidden == showHiddenFiles,
+              activeTab.viewMode != .branchView else { return }
+        // Not under the user's hands: while a name is typed or a mouse button is down.
+        if inlineRenameItemID != nil || NSEvent.pressedMouseButtons != 0 {
+            changePending = true
+            return
+        }
+        let sizes = activeTab.calculatedDirSizes
+        let counting = Dictionary(rawItems.filter(\.isCalculatingSize).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let new = items.map { item -> FileItem in
+            guard item.isDirectory else { return item }
+            var copy = item
+            copy.calculatedDirectorySize = sizes[item.fullPath] ?? counting[item.id]?.calculatedDirectorySize
+            copy.isCalculatingSize = counting[item.id] != nil
+            return copy
+        }
+        guard Set(new) != Set(rawItems) else { return }
+        errorMessage = nil
+        rawItems = new
+        let there = Set(new.map(\.id))
+        if !selectedItemIDs.isSubset(of: there) {
+            selectedItemIDs.formIntersection(there)
+            syncSelectionToTab()
+        }
+        applySortAndFilter(fallbackCursorID: cursorItemID, fallbackCursorIndex: cursorIndex, scrollIntoView: false)
+    }
+
     // MARK: - Reload & Sorting
 
     public func reload(selectingItemNamed targetName: String? = nil) {
         errorMessage = nil
+        watchCurrentFolder()
         let previousCursorID = cursorItemID
         let previousCursorIndex = cursorIndex
         selectedItemIDs = tabSelections[activeTab.id] ?? []
@@ -472,7 +551,8 @@ public final class PanelController: ObservableObject {
     public func applySortAndFilter(
         preferredSelectName: String? = nil,
         fallbackCursorID: String? = nil,
-        fallbackCursorIndex: Int? = nil
+        fallbackCursorIndex: Int? = nil,
+        scrollIntoView: Bool = true
     ) {
         let parentEntries = rawItems.filter { $0.isParentDirectoryEntry }
         var regularEntries = rawItems.filter { !$0.isParentDirectoryEntry }
@@ -538,11 +618,11 @@ public final class PanelController: ObservableObject {
             setCursor(to: idx, scrollIntoView: true)
         } else if let prevID = fallbackCursorID ?? cursorItemID,
                   let idx = displayedItems.firstIndex(where: { $0.id == prevID }) {
-            setCursor(to: idx, scrollIntoView: true)
+            setCursor(to: idx, scrollIntoView: scrollIntoView)
         } else if let prevIdx = fallbackCursorIndex, prevIdx > 0 {
-            setCursor(to: prevIdx, scrollIntoView: true)
+            setCursor(to: prevIdx, scrollIntoView: scrollIntoView)
         } else {
-            setCursor(to: 0, scrollIntoView: true)
+            setCursor(to: 0, scrollIntoView: scrollIntoView)
         }
     }
 
@@ -582,6 +662,7 @@ public final class PanelController: ObservableObject {
 
         activeTab.currentPath = stdPath
         activeTab.vfsMode = .localDirectory(path: stdPath)
+        folderVisited?(stdPath)
         clearSelection()
         activeTab.quickFilter = ""
         isQuickFilterVisible = false
@@ -1196,6 +1277,8 @@ public enum ActiveCommanderSheet: Identifiable {
     case remoteConnections
     case diskSpaceAnalyzer(path: String)
     case backgroundTransferManager
+    case commandPalette
+    case fileUsers(paths: [String])
     case selectGroupDialog(isSelect: Bool)
     case fileProperties(item: FileItem)
     case exportFileList(items: [FileItem], directoryPath: String)
@@ -1238,6 +1321,8 @@ public enum ActiveCommanderSheet: Identifiable {
         case .remoteConnections: return "remote"
         case .diskSpaceAnalyzer(let p): return "diskspace:\(p)"
         case .backgroundTransferManager: return "bgm"
+        case .commandPalette: return "palette"
+        case .fileUsers(let paths): return "fileusers:\(paths.first ?? "")"
         case .selectGroupDialog(let s): return "selgroup:\(s)"
         case .fileProperties(let item): return "props:\(item.id)"
         case .exportFileList: return "exportlist"
@@ -1327,6 +1412,9 @@ public final class CommanderViewModel: ObservableObject {
 
         self.remoteProfiles = []
 
+        for panel in [lPanel, rPanel] {
+            panel.folderVisited = { [weak self] in self?.quickAccess.visited($0) }
+        }
         loadSavedConfiguration()
     }
 
@@ -1922,6 +2010,60 @@ public final class CommanderViewModel: ObservableObject {
         activeSheet = .exportFileList(items: items, directoryPath: activePanel.currentPath)
     }
 
+    // MARK: - Shelf, folder history, file users
+
+    /// Visited folders and the shelf. Not @Published: going to a folder must not redraw everything.
+    public private(set) var quickAccess = QuickAccessData()
+    private var savedQuickAccess = QuickAccessData()
+    /// Items collected from several folders, to be copied or moved together.
+    @Published public private(set) var shelf: [String] = []
+
+    /// Called by the app at start (tests keep nothing).
+    public func loadQuickAccess() {
+        quickAccess = QuickAccessData.load()
+        savedQuickAccess = quickAccess
+        shelf = quickAccess.shelf
+    }
+
+    private func saveQuickAccessIfChanged() {
+        guard quickAccess != savedQuickAccess, (try? quickAccess.save()) != nil else { return }
+        savedQuickAccess = quickAccess
+    }
+
+    public func addToShelf(_ paths: [String]) {
+        let added = quickAccess.addToShelf(paths)
+        shelf = quickAccess.shelf
+        statusBannerMessage = added == 0 ? "Already on the shelf" : "\(added) item(s) added, \(shelf.count) on the shelf"
+    }
+
+    public func addSelectionToShelf() {
+        if refuseUnlessLocalFiles([activePanel]) { return }
+        // Entries inside an archive are no files of their own.
+        let paths = activePanel.actionableItems.map(\.fullPath).filter { UndoEngine.exists($0) }
+        guard !paths.isEmpty else {
+            statusBannerMessage = "Select what goes on the shelf"
+            return
+        }
+        addToShelf(paths)
+    }
+
+    public func removeFromShelf(_ paths: Set<String>) {
+        quickAccess.shelf.removeAll { paths.contains($0) }
+        shelf = quickAccess.shelf
+    }
+
+    /// Items moved or deleted meanwhile fall off.
+    public func dropMissingShelfItems() {
+        removeFromShelf(Set(shelf.filter { !UndoEngine.exists($0) }))
+    }
+
+    public func showFileUsers() {
+        if refuseUnlessLocalFiles([activePanel]) { return }
+        let paths = activePanel.actionableItems.map(\.fullPath)
+        // On "..": the folder itself (for a drive that cannot be ejected).
+        activeSheet = .fileUsers(paths: paths.isEmpty ? [activePanel.currentPath] : paths)
+    }
+
     // MARK: - Undo (Cmd+Z)
 
     /// Operations of this session that can be taken back, newest last.
@@ -2054,6 +2196,13 @@ public final class CommanderViewModel: ObservableObject {
         autosaveTimer = timer
     }
 
+    /// Panels show at once what other programs change. Started by the app, never by tests.
+    public func startFollowingFolderChanges() {
+        PanelController.followsFolderChanges = true
+        leftPanel.watchCurrentFolder()
+        rightPanel.watchCurrentFolder()
+    }
+
     private var freeSpaceTimer: Timer?
 
     /// Keeps the free space of both panels current, also while copying or when another program
@@ -2073,6 +2222,7 @@ public final class CommanderViewModel: ObservableObject {
     /// Writes the configuration if it differs from the last one written.
     public func autosaveNow() {
         guard autosaveTimer != nil else { return }
+        saveQuickAccessIfChanged()
         let cfg = makeConfiguration()
         guard let data = try? JSONEncoder().encode(cfg), data != lastSavedConfiguration else { return }
         do {

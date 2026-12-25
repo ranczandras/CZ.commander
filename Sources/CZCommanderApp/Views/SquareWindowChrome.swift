@@ -41,6 +41,8 @@ enum MainWindowController {
                         FileOperationManager.shared.copy(sources, to: destination, options: options, background: true)
                     }
                 }
+                viewModel.loadQuickAccess()
+                viewModel.startFollowingFolderChanges()
                 viewModel.undoHandler = { FileOperationManager.shared.undo($0) }
                 // Snapshot / benchmark runs must not overwrite the user's settings.
                 let env = ProcessInfo.processInfo.environment

@@ -704,7 +704,9 @@ final class FileContextMenuTarget: NSObject {
         if item.isArchive {
             addItem("Unpack Archive... (Alt+F9)", action: #selector(ctxUnpack(_:)))
         }
+        addItem("Add to Shelf (Cmd+Shift+D)", action: #selector(ctxShelf(_:)))
         menu.addItem(.separator())
+        addItem("Which Program Uses It?", action: #selector(ctxUsers(_:)))
         addItem("Properties & Hash Inspector (Alt+Enter)", action: #selector(ctxProps(_:)))
         addItem("Reveal in Finder", action: #selector(ctxReveal(_:)))
         menu.addItem(.separator())
@@ -728,6 +730,8 @@ final class FileContextMenuTarget: NSObject {
     @objc private func ctxMove(_ sender: NSMenuItem) { viewModel.triggerF6Move() }
     @objc private func ctxPack(_ sender: NSMenuItem) { viewModel.openPackDialog() }
     @objc private func ctxUnpack(_ sender: NSMenuItem) { viewModel.openUnpackDialog() }
+    @objc private func ctxShelf(_ sender: NSMenuItem) { viewModel.addSelectionToShelf() }
+    @objc private func ctxUsers(_ sender: NSMenuItem) { viewModel.showFileUsers() }
     @objc private func ctxProps(_ sender: NSMenuItem) { viewModel.openFilePropertiesInspector() }
     @objc private func ctxReveal(_ sender: NSMenuItem) {
         if let item = sender.representedObject as? FileItem {

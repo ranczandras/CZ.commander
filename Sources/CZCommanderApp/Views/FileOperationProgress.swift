@@ -373,6 +373,10 @@ final class FileOperationManager: ObservableObject {
         let vm = viewModel ?? CommanderViewModel.shared
         vm.activePanel.activeTab.selectedItemIDs.removeAll()
         DropboxPanelCache.shared.invalidateAll()
+        // Moved off the shelf's old places.
+        if case .move(let sources, _, _) = job.kind, !vm.shelf.isEmpty {
+            vm.removeFromShelf(Set(sources.filter { !FileManager.default.fileExists(atPath: $0) }))
+        }
         vm.leftPanel.reload()
         vm.rightPanel.reload()
         current = nil

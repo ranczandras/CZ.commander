@@ -120,6 +120,11 @@ Settings and tabs are stored in `~/Library/Application Support/CZ.commander/conf
 - `F7` new folder: several at once (`a|b|c`), nested paths, date / time templates.
 - `F8` delete to Trash with a confirmation dialog; `Shift+F8` deletes permanently.
 - `Cmd+Z` undoes copy, move, rename, multi-rename, new folder and delete to Trash (the last 50 operations of the session). Undo never overwrites and never deletes for good: copies go to the Trash, moved files go back only when their old place is free.
+- Panels follow changes made by other programs by themselves (network shares within a few seconds); cursor, selection and scroll position stay.
+- `Cmd+K` command palette: a few letters find any menu command or a folder you visited; a typed path goes there.
+- Shelf: collect items from several folders (`Cmd+Shift+D` or drag and drop), then copy or move them together.
+- "Which Program Uses It?" (context menu, Commands menu) shows what keeps a file, folder or drive busy.
+- Disk Space Analyzer with a map: the area of each block is its size.
 
 ### Power tools
 - **Multi-Rename** (`Cmd+M`): `[N]`, `[N1-5]`, `[E]`, `[C]`, `[YMD]`, `[hms]` masks, search & replace (incl. regex), case conversion, counters, live preview with conflict check, undo, presets.
