@@ -49,7 +49,7 @@ public sealed class UiTests
             void Press(Window w, Key key, PhysicalKey physical, RawInputModifiers modifiers = RawInputModifiers.None)
             {
                 w.KeyPress(key, modifiers, physical, null);
-                w.KeyRelease(key, modifiers, physical, null);
+                if (w.IsVisible) w.KeyRelease(key, modifiers, physical, null);  // Enter may have closed it
             }
 
             window.KeyTextInput("notes");

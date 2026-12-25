@@ -119,10 +119,12 @@ public sealed class CoreTests : IDisposable
     {
         for (int i = 0; i < 800; i++) Write($"src/T/f{i}.txt", $"new{i}");
         var control = new TransferControl();
-        Assert.ThrowsAny<OperationCanceledException>(() => Transfer.Run([P("src/T")], P("dst"), true, control: control,
+        Assert.ThrowsAny<OperationCanceledException>(() => Transfer.Run([P("src/T")], P("dst"), false, control: control,
             report: p => { if (p.Files > 50) control.Cancel(); }));
         foreach (var file in Directory.GetFiles(P("dst"), "*", SearchOption.AllDirectories))
             Assert.StartsWith("new", File.ReadAllText(file));
+        Assert.NotEqual(800, Directory.GetFiles(P("dst"), "*", SearchOption.AllDirectories).Length);
+        Assert.Equal(800, Directory.GetFiles(P("src/T")).Length);
     }
 
     [Fact]
