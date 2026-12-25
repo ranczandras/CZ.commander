@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <AssemblyName>CZ.commander</AssemblyName>
+    <RootNamespace>CZCommander.App</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
+    <Product>CZ.commander</Product>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Avalonia.Desktop" Version="12.2.2" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.2.2" />
+    <PackageReference Include="Avalonia.Fonts.Inter" Version="12.2.2" />
+    <ProjectReference Include="../Core/CZCommander.Core.csproj" />
+  </ItemGroup>
+</Project>

@@ -2,3 +2,7 @@
 .build/
 *.app/
 *.iconset/
+
+# Windows version
+windows/**/bin/
+windows/**/obj/

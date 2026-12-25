@@ -1,0 +1,29 @@
+name: Windows
+on:
+  push:
+    paths: ["windows/**", ".github/workflows/windows.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test
+        run: dotnet test windows/Tests/CZCommander.Tests.csproj -c Release --logger "console;verbosity=normal"
+        env:
+          CZ_PICTURES: ${{ github.workspace }}\pictures
+      - name: Publish
+        run: dotnet publish windows/App/CZCommander.csproj -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o out
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pictures
+          path: pictures
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v7
+        with:
+          name: CZ.commander-windows
+          path: out
