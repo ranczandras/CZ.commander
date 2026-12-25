@@ -41,7 +41,7 @@ public sealed class CoreTests : IDisposable
     public void Panel_keeps_cursor_and_selection_when_the_folder_changes()
     {
         foreach (var n in new[] { "b", "d", "f" }) Write($"src/{n}.txt", n);
-        var panel = new Panel(P("src"));
+        var panel = new FilePanel(P("src"));
         panel.Reload("d.txt");
         panel.Selected.UnionWith(["b.txt", "f.txt"]);
         Write("src/a.txt", "a");

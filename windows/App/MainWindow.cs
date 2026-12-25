@@ -15,7 +15,7 @@ namespace CZCommander.App;
 /// <summary>Drives, tabs, path, list and status of one side.</summary>
 public sealed class PanelView : DockPanel
 {
-    public Panel Panel { get; }
+    public FilePanel Panel { get; }
     public FileList List { get; }
     readonly StackPanel drives = new() { Orientation = Orientation.Horizontal, Spacing = 3 }, tabs = new() { Orientation = Orientation.Horizontal, Spacing = 3 };
     readonly TextBlock space = new() { FontSize = 12, Opacity = 0.75 }, status = new() { FontSize = 12 }, search = new() { FontWeight = FontWeight.SemiBold };
@@ -28,7 +28,7 @@ public sealed class PanelView : DockPanel
     public event Action? Activated;
     public event Action<string>? Message;
 
-    public PanelView(Panel panel)
+    public PanelView(FilePanel panel)
     {
         Panel = panel;
         List = new(panel);
@@ -188,11 +188,11 @@ public sealed class MainWindow : Window
     PanelView Make(List<Settings.SavedTab> saved, int index, bool hidden, string home)
     {
         var there = saved.Where(t => Directory.Exists(t.Path)).ToList();
-        var panel = new Panel(there.Count > 0 ? there[0].Path : home) { ShowHidden = hidden };
+        var panel = new FilePanel(there.Count > 0 ? there[0].Path : home) { ShowHidden = hidden };
         if (there.Count > 0)
         {
             panel.Tabs.Clear();
-            panel.Tabs.AddRange(there.Select(t => new Panel.Tab(t.Path) { Sort = t.Sort, Ascending = t.Ascending }));
+            panel.Tabs.AddRange(there.Select(t => new FilePanel.Tab(t.Path) { Sort = t.Sort, Ascending = t.Ascending }));
         }
         var view = new PanelView(panel);
         view.Activated += () => Activate(view);
@@ -205,7 +205,7 @@ public sealed class MainWindow : Window
 
     public Settings Remember()
     {
-        static List<Settings.SavedTab> Tabs(Panel p) => p.Tabs.Select(t => new Settings.SavedTab { Path = t.Path, Sort = t.Sort, Ascending = t.Ascending }).ToList();
+        static List<Settings.SavedTab> Tabs(FilePanel p) => p.Tabs.Select(t => new Settings.SavedTab { Path = t.Path, Sort = t.Sort, Ascending = t.Ascending }).ToList();
         return new()
         {
             Left = Tabs(left.Panel), Right = Tabs(right.Panel), LeftTab = left.Panel.TabIndex, RightTab = right.Panel.TabIndex,

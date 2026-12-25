@@ -17,10 +17,10 @@ public sealed class FileList : Control
     const double RowHeight = 21, HeaderHeight = 23, SizeWidth = 82, DateWidth = 122, ExtensionWidth = 56, Gap = 8;
     static readonly Typeface Regular = new("Inter, Segoe UI"), Bold = new("Inter, Segoe UI", FontStyle.Normal, FontWeight.SemiBold);
 
-    readonly Panel panel;
+    readonly FilePanel panel;
     int top;
 
-    public FileList(Panel panel)
+    public FileList(FilePanel panel)
     {
         this.panel = panel;
         Focusable = true;

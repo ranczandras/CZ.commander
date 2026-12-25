@@ -1,7 +1,7 @@
 namespace CZCommander.Core;
 
 /// <summary>One side of the window: folder, list, cursor, selection, history. No drawing here.</summary>
-public sealed class Panel
+public sealed class FilePanel
 {
     public sealed class Tab(string path)
     {
@@ -31,7 +31,7 @@ public sealed class Panel
     /// <summary>Another folder is shown.</summary>
     public event Action<string>? Went;
 
-    public Panel(string path) { Tabs.Add(new(path)); }
+    public FilePanel(string path) { Tabs.Add(new(path)); }
 
     public FileItem? Focused => Cursor >= 0 && Cursor < Items.Count ? Items[Cursor] : null;
 
