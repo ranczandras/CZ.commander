@@ -104,7 +104,9 @@ final class FileOperation: ObservableObject, Identifiable {
     func fitWindow() {
         guard let window = AuxWindow.window(windowID) else { return }
         let queue = FileOperationManager.shared.queued.count
-        let needed = CGFloat(330 + max(0, progress.lanes.count - 1) * 34 + (queue > 0 ? 40 + min(queue, 8) * 34 : 0))
+        let laneRows = max(0, progress.lanes.count - 1)
+        let queueHeight = queue > 0 ? 40 + min(queue, 8) * 34 : 0
+        let needed = CGFloat(330 + laneRows * 34 + queueHeight)
         var frame = window.frame
         guard frame.height < needed else { return }
         frame.origin.y -= needed - frame.height
