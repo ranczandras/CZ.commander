@@ -76,28 +76,8 @@ public struct CopyMoveSheetView: View {
             Divider()
 
             HStack {
-                Button("F2 Queue (Background)") {
-                    // Archive panels need the archive routes of Start: their paths are not plain folders
-                    // ("x.zip#/entry" sources do not exist; the target would be the archive's folder).
-                    if isArchivePanel(viewModel.activePanel) || isArchivePanel(viewModel.inactivePanel) {
-                        executeOperation()
-                        return
-                    }
-                    let opts = FileOperationOptions(
-                        targetMask: targetMask,
-                        overwritePolicy: overwritePolicy,
-                        preserveTimestamps: preserveTimestamps,
-                        preservePermissions: preservePermissions,
-                        verifyAfterCopy: verifyAfterCopy
-                    )
-                    viewModel.enqueueTransferJob(
-                        sources: sources.map { $0.fullPath },
-                        destination: destinationDir,
-                        isMove: isMove,
-                        options: opts
-                    )
-                    dismiss()
-                }
+                Button("Queue (F2)") { queueOperation() }
+                    .help("Wait until the running copies have finished, then start")
                 .disabled(isWorking)
 
                 Spacer()
@@ -117,11 +97,37 @@ public struct CopyMoveSheetView: View {
         }
         .padding(20)
         .frame(width: 540)
+        .onAppear { CommanderKeyboardRouter.shared.setDialogKeys([120: { queueOperation() }]) }  // F2
     }
 
     private func isArchivePanel(_ panel: PanelController) -> Bool {
         if case .archive = panel.activeTab.vfsMode { return true }
         return false
+    }
+
+    /// F2: waits for its turn. OK starts at once, beside whatever is running.
+    private func queueOperation() {
+        guard !isWorking else { return }
+        // Archive panels need the archive routes of Start: their paths are not plain folders
+        // ("x.zip#/entry" sources do not exist; the target would be the archive's folder).
+        if isArchivePanel(viewModel.activePanel) || isArchivePanel(viewModel.inactivePanel) {
+            executeOperation()
+            return
+        }
+        let opts = FileOperationOptions(
+            targetMask: targetMask,
+            overwritePolicy: overwritePolicy,
+            preserveTimestamps: preserveTimestamps,
+            preservePermissions: preservePermissions,
+            verifyAfterCopy: verifyAfterCopy
+        )
+        viewModel.enqueueTransferJob(
+            sources: sources.map { $0.fullPath },
+            destination: destinationDir,
+            isMove: isMove,
+            options: opts
+        )
+        dismiss()
     }
 
     private func executeOperation() {

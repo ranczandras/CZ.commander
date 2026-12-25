@@ -238,8 +238,38 @@ struct FileUsersSheetView: View {
 @MainActor
 enum ShelfWindowController {
     static let id = "shelf"
+    private static var monitors: [Any] = []
+    private static var pressedAt: NSPoint?
+
+    /// Esc: true when the shelf was open and is closed now.
+    static func closeIfOpen() -> Bool {
+        guard AuxWindow.isVisible(id) else { return false }
+        AuxWindow.hide(id)
+        CommanderKeyboardRouter.shared.focusKeyCaptureView()
+        return true
+    }
+
+    /// A click anywhere else closes the shelf too. Dragging does not: that is how files get on it.
+    private static func watchClicks() {
+        guard monitors.isEmpty else { return }
+        func clicked(_ event: NSEvent) {
+            guard AuxWindow.isVisible(id), let window = AuxWindow.window(id) else { return }
+            let point = NSEvent.mouseLocation
+            if event.type == .leftMouseDown || event.type == .rightMouseDown {
+                pressedAt = window.frame.contains(point) ? nil : point
+            } else if let start = pressedAt {
+                pressedAt = nil
+                if hypot(point.x - start.x, point.y - start.y) < 5 { AuxWindow.hide(id) }
+            }
+        }
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp]
+        // In this app and in other apps.
+        if let m = NSEvent.addLocalMonitorForEvents(matching: clicks, handler: { clicked($0); return $0 }) { monitors.append(m) }
+        if let m = NSEvent.addGlobalMonitorForEvents(matching: clicks, handler: { clicked($0) }) { monitors.append(m) }
+    }
 
     static func show(viewModel: CommanderViewModel) {
+        watchClicks()
         viewModel.dropMissingShelfItems()
         AuxWindow.show(id: id, title: "Shelf", size: NSSize(width: 420, height: 380), minSize: NSSize(width: 340, height: 220), floating: true) {
             ShelfView(viewModel: viewModel)

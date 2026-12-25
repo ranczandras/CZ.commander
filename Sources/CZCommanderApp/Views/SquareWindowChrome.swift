@@ -36,9 +36,9 @@ enum MainWindowController {
                 DropboxIntegration.install(viewModel: viewModel)
                 viewModel.transferHandler = { sources, destination, isMove, options in
                     if isMove {
-                        FileOperationManager.shared.move(sources, to: destination, options: options, background: true)
+                        FileOperationManager.shared.move(sources, to: destination, options: options, queue: true)
                     } else {
-                        FileOperationManager.shared.copy(sources, to: destination, options: options, background: true)
+                        FileOperationManager.shared.copy(sources, to: destination, options: options, queue: true)
                     }
                 }
                 viewModel.loadQuickAccess()

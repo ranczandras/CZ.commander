@@ -4,8 +4,114 @@ import CZCommanderCore
 
 // Total Commander style progress for copy (F5), move (F6) and unpack (Alt+F9): what is being
 // copied from where to where, a bar for the current file and one for the whole job, speed,
-// elapsed and remaining time, Pause / Background / Cancel. Jobs run one after the other on a
-// background thread; "Background" hides the dialog and a toolbar indicator brings it back.
+// elapsed and remaining time, Pause / Background / Cancel. Jobs run side by side, each with a
+// window of its own. F2 in the copy dialog queues instead: such jobs wait until nothing else runs
+// and then go one after the other.
+
+/// One running (or just ended, with its result still on screen) copy, move, unpack or undo.
+@MainActor
+final class FileOperation: ObservableObject, Identifiable {
+    /// Hand-over between the UI (writes) and the waiting transfer thread (reads).
+    final class AnswerBox: @unchecked Sendable {
+        let lock = NSLock()
+        var value: TransferConflictDecision = .skip
+        let signal = DispatchSemaphore(value: 0)
+    }
+
+    let id = UUID()
+    fileprivate(set) var job: FileOperationManager.Job
+    /// Its window; numbers of closed windows are used again.
+    let slot: Int
+    var windowID: String { slot == 0 ? "fileop" : "fileop-\(slot)" }
+
+    @Published fileprivate(set) var progress = FileOperationProgress()
+    @Published fileprivate(set) var outcome: FileOperationManager.Outcome = .running
+    @Published fileprivate(set) var isPaused = false
+    /// A target that exists; the job waits until `answer(_:)` is called.
+    @Published fileprivate(set) var pendingConflict: TransferConflict?
+    /// The thread is at work (false: the window only shows how it ended).
+    @Published fileprivate(set) var isRunning = true
+
+    fileprivate var control = TransferControl()
+    fileprivate let answerBox = AnswerBox()
+
+    fileprivate init(job: FileOperationManager.Job, slot: Int) {
+        self.job = job
+        self.slot = slot
+        progress.isScanning = true
+    }
+
+    func togglePause() {
+        guard isRunning else { return }
+        if isPaused { control.resume() } else { control.pause() }
+        isPaused.toggle()
+    }
+
+    func cancel() {
+        if pendingConflict != nil { answer(.cancel) }
+        control.cancel()
+        isPaused = false
+    }
+
+    /// The user's choice in the "File exists" panel.
+    func answer(_ decision: TransferConflictDecision) {
+        guard pendingConflict != nil else { return }
+        answerBox.lock.withLock { answerBox.value = decision }
+        pendingConflict = nil
+        answerBox.signal.signal()
+    }
+
+    /// Called on the transfer thread: shows the question and blocks until it is answered.
+    fileprivate nonisolated func ask(_ conflict: TransferConflict) -> TransferConflictDecision {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                self.pendingConflict = conflict
+                self.showWindow()
+            }
+        }
+        answerBox.signal.wait()
+        return answerBox.lock.withLock { answerBox.value }
+    }
+
+    // MARK: Window
+
+    func showWindow() {
+        let isNew = AuxWindow.window(windowID) == nil
+        AuxWindow.closeHandlers[windowID] = { [weak self] in self?.closeRequested() }
+        AuxWindow.show(id: windowID, title: "File Operation", size: NSSize(width: 640, height: 330),
+                       minSize: NSSize(width: 560, height: 260), floating: true) {
+            FileOperationProgressView(operation: self)
+        }
+        if isNew, slot > 0, let window = AuxWindow.window(windowID) {
+            // Beside the first one, so its title and bars stay readable.
+            let first = AuxWindow.window("fileop")?.frame ?? window.frame
+            let step = CGFloat(slot % 8) * 34
+            window.setFrameOrigin(NSPoint(x: first.minX + step, y: first.minY - step))
+        }
+    }
+
+    /// "Background": hides the window, the job keeps running (its toolbar indicator brings it back).
+    func hideWindow() { AuxWindow.hide(windowID) }
+
+    /// Esc or the title bar's close button: a running job goes to the background, a finished one
+    /// (error shown, password asked) is dismissed.
+    func closeRequested() {
+        if isRunning { hideWindow() } else { FileOperationManager.shared.dismiss(self) }
+    }
+
+    /// Grows the window so every parallel Dropbox lane and the queue fit (never shrinks one the
+    /// user made bigger).
+    func fitWindow() {
+        guard let window = AuxWindow.window(windowID) else { return }
+        let queue = FileOperationManager.shared.queued.count
+        let needed = CGFloat(330 + max(0, progress.lanes.count - 1) * 34 + (queue > 0 ? 40 + min(queue, 8) * 34 : 0))
+        var frame = window.frame
+        guard frame.height < needed else { return }
+        frame.origin.y -= needed - frame.height
+        frame.size.height = needed
+        window.setFrame(frame, display: true)
+    }
+}
 
 @MainActor
 final class FileOperationManager: ObservableObject {
@@ -43,152 +149,126 @@ final class FileOperationManager: ObservableObject {
         case needsPassword(archive: String, wrong: Bool)
     }
 
-    private var passwordJob: Job?
-
-    /// Runs the job that stopped for a password again, with `password`.
-    func retry(withPassword password: String) {
-        guard let job = passwordJob else { return }
-        passwordJob = nil
-        let kind: Kind
-        switch job.kind {
-        case .unpack(let a, let d, let f, _): kind = .unpack(archives: a, destination: d, alwaysFolder: f, password: password)
-        case .extract(let a, let e, let d, _): kind = .extract(archive: a, entries: e, destination: d, password: password)
-        default: return
-        }
-        run(Job(kind: kind, title: job.title, onFinish: job.onFinish), showDialog: true)
-    }
-
-    func cancelPasswordRequest() {
-        passwordJob = nil
-        outcome = .running
-        hideDialog()
-        if let next = queued.first {
-            queued.removeFirst()
-            run(next, showDialog: false)
-        }
-    }
-
-    @Published private(set) var current: Job? = nil
-    @Published private(set) var progress = FileOperationProgress()
-    @Published private(set) var outcome: Outcome = .running
-    @Published private(set) var isPaused = false
+    /// Oldest first.
+    @Published private(set) var operations: [FileOperation] = []
+    /// Waiting for their turn (F2).
     @Published private(set) var queued: [Job] = []
     /// Transfers waiting for OK in the confirmation dialog (first one shown).
     @Published var pendingTransfers: [PendingTransfer] = []
     var pendingTransfer: PendingTransfer? { pendingTransfers.first }
-    /// A target that exists; the job waits until `answer(_:)` is called.
-    @Published private(set) var pendingConflict: TransferConflict? = nil
-    /// Hand-over between the UI (writes) and the waiting transfer thread (reads).
-    final class AnswerBox: @unchecked Sendable {
-        let lock = NSLock()
-        var value: TransferConflictDecision = .skip
-        let signal = DispatchSemaphore(value: 0)
-    }
-    nonisolated let answerBox = AnswerBox()
+    /// Set while a confirmed transfer is started with F2 instead of OK.
+    var queuesNextJobs = false
 
-    private var control = TransferControl()
     weak var viewModel: CommanderViewModel?
+    private var vm: CommanderViewModel { viewModel ?? CommanderViewModel.shared }
 
-    var isBusy: Bool { current != nil }
+    var isBusy: Bool { !queued.isEmpty || operations.contains(where: \.isRunning) }
 
     // MARK: Start
 
     func copy(_ sources: [String], to destination: String, options: FileOperationOptions = FileOperationOptions(overwritePolicy: .ask),
-              background: Bool = false) {
-        enqueue(Job(kind: .copy(sources: sources, destination: destination, options: options),
-                    title: "Copy " + Self.countText(sources) + " to " + Self.short(destination)), background: background)
+              queue: Bool = false, background: Bool = false) {
+        add(Job(kind: .copy(sources: sources, destination: destination, options: options),
+                title: "Copy " + Self.countText(sources) + " to " + Self.short(destination)), queue: queue, background: background)
     }
 
     func move(_ sources: [String], to destination: String, options: FileOperationOptions = FileOperationOptions(overwritePolicy: .ask),
-              background: Bool = false) {
-        enqueue(Job(kind: .move(sources: sources, destination: destination, options: options),
-                    title: "Move " + Self.countText(sources) + " to " + Self.short(destination)), background: background)
+              queue: Bool = false, background: Bool = false) {
+        add(Job(kind: .move(sources: sources, destination: destination, options: options),
+                title: "Move " + Self.countText(sources) + " to " + Self.short(destination)), queue: queue, background: background)
     }
 
-    /// Takes `record` back. One operation at a time: undoing while something is being copied
-    /// could pull files away from under it.
+    /// Takes `record` back. Only while nothing else runs: undoing during a copy could pull files
+    /// away from under it.
     func undo(_ record: UndoRecord) {
-        let vm = viewModel ?? CommanderViewModel.shared
-        guard current == nil, queued.isEmpty, outcome == .running else {
-            vm.statusBannerMessage = "Undo is available when the running operation has finished"
+        guard !isBusy else {
+            vm.statusBannerMessage = "Undo is available when the running operations have finished"
             return
         }
         vm.forgetUndo(record.id)
-        run(Job(kind: .undo(record), title: "Undo " + record.title), showDialog: record.copiesBetweenDrives)
+        run(Job(kind: .undo(record), title: "Undo " + record.title), showWindow: record.copiesBetweenDrives)
     }
 
     func unpack(_ archives: [String], to destination: String, alwaysFolder: Bool) {
-        enqueue(Job(kind: .unpack(archives: archives, destination: destination, alwaysFolder: alwaysFolder),
-                    title: "Unpack " + Self.countText(archives) + " to " + Self.short(destination)), background: false)
+        add(Job(kind: .unpack(archives: archives, destination: destination, alwaysFolder: alwaysFolder),
+                title: "Unpack " + Self.countText(archives) + " to " + Self.short(destination)))
     }
 
     func extract(from archive: String, entries: [String], to destination: String) {
-        enqueue(Job(kind: .extract(archive: archive, entries: entries, destination: destination),
-                    title: "Unpack \(entries.count) item(s) to " + Self.short(destination)), background: false)
+        add(Job(kind: .extract(archive: archive, entries: entries, destination: destination),
+                title: "Unpack \(entries.count) item(s) to " + Self.short(destination)))
     }
 
     func dropbox(_ kind: Kind, title: String, background: Bool = false, onFinish: ((Outcome) -> Void)? = nil) {
-        enqueue(Job(kind: kind, title: title, onFinish: onFinish), background: background)
+        add(Job(kind: kind, title: title, onFinish: onFinish), background: background)
     }
 
-    private func enqueue(_ job: Job, background: Bool) {
-        // A failed job's error or a password question still on screen (outcome not .running) holds
-        // the queue: starting now would wipe that panel and strand the job waiting for its password.
-        if current == nil && outcome == .running {
-            run(job, showDialog: !background)
-        } else {
+    private func add(_ job: Job, queue: Bool = false, background: Bool = false) {
+        if queue || queuesNextJobs {
             queued.append(job)
-            if !background { showDialog() }
+            if operations.contains(where: \.isRunning) || queued.count > 1 {
+                vm.statusBannerMessage = "Queued: " + job.title
+            }
+            startNextQueued()
+        } else {
+            run(job, showWindow: !background)
         }
+    }
+
+    /// Queued jobs start when nothing runs any more, one at a time.
+    private func startNextQueued() {
+        guard !queued.isEmpty, !operations.contains(where: \.isRunning) else { return }
+        run(queued.removeFirst(), showWindow: false)
     }
 
     // MARK: Controls
 
-    func togglePause() {
-        guard current != nil, outcome == .running else { return }
-        if isPaused { control.resume() } else { control.pause() }
-        isPaused.toggle()
-    }
-
-    func cancel() {
-        if pendingConflict != nil { answer(.cancel) }
-        control.cancel()
-        isPaused = false
-    }
-
-    /// The user's choice in the "File exists" panel.
-    func answer(_ decision: TransferConflictDecision) {
-        guard pendingConflict != nil else { return }
-        answerBox.lock.withLock { answerBox.value = decision }
-        pendingConflict = nil
-        answerBox.signal.signal()
-    }
-
-    /// Called on the transfer thread: shows the question and blocks until it is answered.
-    nonisolated static func ask(_ conflict: TransferConflict, box: AnswerBox) -> TransferConflictDecision {
-        DispatchQueue.main.async {
-            MainActor.assumeIsolated {
-                let m = FileOperationManager.shared
-                m.pendingConflict = conflict
-                m.showDialog()
-            }
-        }
-        box.signal.wait()
-        return box.lock.withLock { box.value }
+    func cancelAll() {
+        queued.removeAll()
+        operations.forEach { $0.cancel() }
     }
 
     func cancelQueued(_ id: UUID) {
+        guard let job = queued.first(where: { $0.id == id }) else { return }
         queued.removeAll { $0.id == id }
+        job.onFinish?(.cancelled)
     }
 
-    /// The progress dialog is its own movable window that floats above the main window.
-    func showDialog() {
-        let vm = viewModel ?? CommanderViewModel.shared
-        AuxWindow.closeHandlers[Self.windowID] = { FileOperationManager.shared.closeRequested() }
-        AuxWindow.show(id: Self.windowID, title: "File Operation", size: NSSize(width: 640, height: 330),
-                       minSize: NSSize(width: 560, height: 260), floating: true) {
-            FileOperationProgressView(viewModel: vm)
+    /// Does not wait for its turn any longer.
+    func startQueuedNow(_ id: UUID) {
+        guard let job = queued.first(where: { $0.id == id }) else { return }
+        queued.removeAll { $0.id == id }
+        run(job, showWindow: true)
+    }
+
+    func showAll() {
+        if operations.isEmpty { vm.statusBannerMessage = "No copy, move or unpack is running" }
+        operations.forEach { $0.showWindow() }
+    }
+
+    /// Closes the window of an operation that has ended.
+    func dismiss(_ operation: FileOperation) {
+        guard !operation.isRunning else { return }
+        AuxWindow.discard(operation.windowID)
+        operations.removeAll { $0 === operation }
+    }
+
+    /// Runs the job that stopped for a password again, with `password`.
+    func retry(_ operation: FileOperation, withPassword password: String) {
+        guard !operation.isRunning else { return }
+        let kind: Kind
+        switch operation.job.kind {
+        case .unpack(let a, let d, let f, _): kind = .unpack(archives: a, destination: d, alwaysFolder: f, password: password)
+        case .extract(let a, let e, let d, _): kind = .extract(archive: a, entries: e, destination: d, password: password)
+        default: return
         }
+        operation.job = Job(kind: kind, title: operation.job.title, onFinish: operation.job.onFinish)
+        operation.outcome = .running
+        operation.isRunning = true
+        operation.control = TransferControl()
+        operation.progress = FileOperationProgress()
+        operation.progress.isScanning = true
+        start(operation)
     }
 
     /// Snapshot hook only: shows the window with four parallel Dropbox files in flight.
@@ -204,74 +284,36 @@ final class FileOperationManager: ObservableObject {
             TransferLane(id: 2, name: "A001_C006.mov", bytes: 210_000_000, total: 2_400_000_000, bytesPerSecond: 23_100_000),
             TransferLane(id: 3, name: "Sound_Day2_Take14.wav", bytes: 40_000_000, total: 380_000_000, bytesPerSecond: 22_400_000),
         ]
-        progress = p
-        current = Job(kind: .copy(sources: [], destination: "", options: FileOperationOptions()), title: "Download 40 items from Dropbox")
-        showDialog()
-    }
-
-    /// Grows the progress window so every parallel lane fits (never shrinks a window the user made bigger).
-    static func fitDialog(lanes: Int) {
-        guard let window = AuxWindow.window(windowID), lanes > 1 else { return }
-        let needed = CGFloat(330 + (lanes - 1) * 34)
-        var frame = window.frame
-        guard frame.height < needed else { return }
-        frame.origin.y -= needed - frame.height
-        frame.size.height = needed
-        window.setFrame(frame, display: true)
-    }
-
-    /// "Background": hides the window, the job keeps running (toolbar indicator brings it back).
-    func hideDialog() {
-        AuxWindow.hide(Self.windowID)
-    }
-
-    static let windowID = "fileop"
-
-    /// Closes the dialog after a failed job was looked at, and goes on with the queue.
-    func dismissResult() {
-        guard current == nil else { hideDialog(); return }
-        outcome = .running
-        if let next = queued.first {
-            queued.removeFirst()
-            run(next, showDialog: true)
-        } else {
-            hideDialog()
-        }
-    }
-
-    /// Esc or the title bar's close button: a running job goes to the background; a finished
-    /// one (error shown, password asked) is dismissed so the queue does not get stuck.
-    func closeRequested() {
-        if case .needsPassword = outcome, current == nil {
-            cancelPasswordRequest()
-        } else if current == nil {
-            dismissResult()
-        } else {
-            hideDialog()
-        }
+        let operation = FileOperation(job: Job(kind: .copy(sources: [], destination: "", options: FileOperationOptions()),
+                                               title: "Download 40 items from Dropbox"), slot: freeSlot)
+        operation.progress = p
+        operations.append(operation)
+        operation.showWindow()
     }
 
     // MARK: Run
 
-    private func run(_ job: Job, showDialog show: Bool) {
-        current = job
-        outcome = .running
-        isPaused = false
-        progress = FileOperationProgress()
-        progress.isScanning = true
-        control = TransferControl()
-        let box = answerBox
-        control.conflictResolver = { conflict in FileOperationManager.ask(conflict, box: box) }
-        let control = self.control
-        if show { showDialog() }
+    private var freeSlot: Int {
+        let used = Set(operations.map(\.slot))
+        return (0...).first { !used.contains($0) }!
+    }
 
-        let report: @Sendable (FileOperationProgress) -> Void = { p in
+    private func run(_ job: Job, showWindow show: Bool) {
+        let operation = FileOperation(job: job, slot: freeSlot)
+        operations.append(operation)
+        if show { operation.showWindow() }
+        start(operation)
+    }
+
+    private func start(_ operation: FileOperation) {
+        let control = operation.control
+        control.conflictResolver = { [weak operation] conflict in operation?.ask(conflict) ?? .cancel }
+        let report: @Sendable (FileOperationProgress) -> Void = { [weak operation] p in
             DispatchQueue.main.async {
-                let m = FileOperationManager.shared
-                if m.current?.id == job.id { m.progress = p }
+                if let operation, operation.isRunning, operation.control === control { operation.progress = p }
             }
         }
-        let kind = job.kind
+        let kind = operation.job.kind
         Task.detached(priority: .userInitiated) {
             var result: Outcome = .finished
             let journal = TransferJournal()
@@ -333,15 +375,14 @@ final class FileOperationManager: ObservableObject {
             let undoOutcome = undone
             await MainActor.run {
                 let m = FileOperationManager.shared
-                m.updateUndo(after: job, journal: journal)
-                m.finish(job, outcome: final, undone: undoOutcome)
+                m.updateUndo(after: operation.job, journal: journal)
+                m.finish(operation, outcome: final, undone: undoOutcome)
             }
         }
     }
 
     /// Puts a finished (or stopped halfway) copy / move on the Cmd+Z list.
     private func updateUndo(after job: Job, journal: TransferJournal) {
-        let vm = viewModel ?? CommanderViewModel.shared
         let isMove: Bool
         switch job.kind {
         case .copy: isMove = false
@@ -353,7 +394,6 @@ final class FileOperationManager: ObservableObject {
 
     /// Returns what the dialog has to show: items that were left alone, or nil.
     private func undoReport(_ record: UndoRecord, _ undone: UndoResult?) -> String? {
-        let vm = viewModel ?? CommanderViewModel.shared
         guard let undone else {
             vm.recordUndo(record)  // cancelled or failed before anything changed: try again later
             return nil
@@ -365,13 +405,15 @@ final class FileOperationManager: ObservableObject {
         return "\(undone.undone) item(s) undone. Left as they are:\n" + shown
     }
 
-    private func finish(_ job: Job, outcome jobResult: Outcome, undone: UndoResult? = nil) {
-        guard current?.id == job.id else { return }
+    private func finish(_ operation: FileOperation, outcome jobResult: Outcome, undone: UndoResult? = nil) {
+        let job = operation.job
         var result = jobResult
         if case .undo(let record) = job.kind, let text = undoReport(record, undone) { result = .failed(text) }
+        operation.isRunning = false
+        operation.isPaused = false
+        operation.pendingConflict = nil
+        operation.outcome = result
         job.onFinish?(result)
-        let vm = viewModel ?? CommanderViewModel.shared
-        vm.activePanel.activeTab.selectedItemIDs.removeAll()
         DropboxPanelCache.shared.invalidateAll()
         // Moved off the shelf's old places.
         if case .move(let sources, _, _) = job.kind, !vm.shelf.isEmpty {
@@ -379,37 +421,25 @@ final class FileOperationManager: ObservableObject {
         }
         vm.leftPanel.reload()
         vm.rightPanel.reload()
-        current = nil
-        isPaused = false
-        outcome = result
         switch result {
-        case .failed:
-            // Keep the dialog (or reopen it) so the error is seen.
-            showDialog()
-            return
-        case .needsPassword:
-            passwordJob = job
-            showDialog()
-            return
+        case .failed, .needsPassword:
+            // Its window stays (or comes back), so the error or the question is seen.
+            operation.showWindow()
         case .cancelled:
             vm.statusBannerMessage = job.title + ": cancelled"
+            dismiss(operation)
         case .finished, .running:
             if case .undo = job.kind {
                 vm.statusBannerMessage = job.title + ": done"
-                break
+            } else {
+                let p = operation.progress
+                let copied = max(0, p.processedFiles - p.skippedFiles)
+                vm.statusBannerMessage = job.title + ": done – \(copied) file(s) copied"
+                    + (p.skippedFiles > 0 ? ", \(p.skippedFiles) skipped (already there)" : "")
             }
-            let p = progress
-            let copied = max(0, p.processedFiles - p.skippedFiles)
-            vm.statusBannerMessage = job.title + ": done – \(copied) file(s) copied"
-                + (p.skippedFiles > 0 ? ", \(p.skippedFiles) skipped (already there)" : "")
+            dismiss(operation)
         }
-        if let next = queued.first {
-            queued.removeFirst()
-            run(next, showDialog: AuxWindow.isVisible(Self.windowID))
-        } else {
-            outcome = .running
-            hideDialog()
-        }
+        startNextQueued()
     }
 
     // MARK: Text helpers
@@ -437,7 +467,7 @@ final class FileOperationManager: ObservableObject {
 // MARK: - Dialog
 
 struct FileOperationProgressView: View {
-    @ObservedObject var viewModel: CommanderViewModel
+    @ObservedObject var operation: FileOperation
     @ObservedObject private var manager = FileOperationManager.shared
 
     private func size(_ b: Int64) -> String { FileItem.formatByteCount(b) }
@@ -447,12 +477,12 @@ struct FileOperationProgressView: View {
             HStack(spacing: 8) {
                 Image(systemName: icon)
                     .font(.system(size: 18, weight: .bold))
-                Text(manager.current?.title ?? lastTitle)
+                Text(operation.job.title)
                     .font(.headline)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer()
-                if manager.isPaused {
+                if operation.isPaused {
                     Text("PAUSED")
                         .font(.system(size: 10, weight: .bold))
                         .foregroundColor(.orange)
@@ -461,11 +491,11 @@ struct FileOperationProgressView: View {
                 }
             }
 
-            if let conflict = manager.pendingConflict {
+            if let conflict = operation.pendingConflict {
                 conflictPanel(conflict)
-            } else if case .needsPassword(let archive, let wrong) = manager.outcome, manager.current == nil {
+            } else if case .needsPassword(let archive, let wrong) = operation.outcome {
                 passwordPanel(archive: archive, wrong: wrong)
-            } else if case .failed(let message) = manager.outcome, manager.current == nil {
+            } else if case .failed(let message) = operation.outcome {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.red)
                     Text(message)
@@ -478,7 +508,7 @@ struct FileOperationProgressView: View {
                 .overlay(Rectangle().stroke(Color.red.opacity(0.5), lineWidth: 1))
                 HStack {
                     Spacer()
-                    Button("Close") { manager.dismissResult() }
+                    Button("Close") { manager.dismiss(operation) }
                         .keyboardShortcut(.defaultAction)
                 }
             } else {
@@ -495,6 +525,8 @@ struct FileOperationProgressView: View {
                     HStack {
                         Text(job.title).font(.system(size: 11)).lineLimit(1).truncationMode(.middle)
                         Spacer()
+                        Button("Start Now") { manager.startQueuedNow(job.id) }
+                            .help("Run it beside the others instead of waiting")
                         Button { manager.cancelQueued(job.id) } label: { Image(systemName: "xmark") }
                             .buttonStyle(.plain)
                             .help("Remove from the queue")
@@ -504,10 +536,10 @@ struct FileOperationProgressView: View {
         }
         .padding(18)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .onExitCommand { manager.closeRequested() }
+        .onExitCommand { operation.closeRequested() }
+        .onAppear { DispatchQueue.main.async { operation.fitWindow() } }
+        .onChange(of: manager.queued.count) { operation.fitWindow() }
     }
-
-    @State private var lastTitle = ""
 
     // MARK: Password
 
@@ -529,7 +561,7 @@ struct FileOperationProgressView: View {
                 Spacer()
                 Button("Cancel") {
                     password = ""
-                    manager.cancelPasswordRequest()
+                    manager.dismiss(operation)
                 }
                 .keyboardShortcut(.cancelAction)
                 Button("Unpack") { submitPassword() }
@@ -547,7 +579,7 @@ struct FileOperationProgressView: View {
         guard !password.isEmpty else { return }
         let pw = password
         password = ""  // never kept after use
-        manager.retry(withPassword: pw)
+        manager.retry(operation, withPassword: pw)
     }
 
     // MARK: File exists
@@ -564,23 +596,23 @@ struct FileOperationProgressView: View {
             conflictRow("With:", c.sourcePath, c.sourceSize, c.sourceDate,
                         newer: (c.sourceDate ?? .distantPast) > (c.targetDate ?? .distantPast))
             HStack(spacing: 6) {
-                Button("Overwrite") { manager.answer(.overwrite) }
+                Button("Overwrite") { operation.answer(.overwrite) }
                     .buttonStyle(SquareProminentButtonStyle())
                     .keyboardShortcut(.defaultAction)
-                Button("Overwrite All") { manager.answer(.overwriteAll) }
-                Button("Overwrite All Older") { manager.answer(.overwriteAllOlder) }
+                Button("Overwrite All") { operation.answer(.overwriteAll) }
+                Button("Overwrite All Older") { operation.answer(.overwriteAllOlder) }
                     .help("Overwrite only where the target is older than the source, for all files")
                 Spacer()
             }
             HStack(spacing: 6) {
-                Button("Skip") { manager.answer(.skip) }
-                Button("Skip All") { manager.answer(.skipAll) }
+                Button("Skip") { operation.answer(.skip) }
+                Button("Skip All") { operation.answer(.skipAll) }
                     .help("Skip every file that already exists with the same size; overwrite the ones whose size differs (broken or changed); copy what is missing")
-                Button("Rename") { manager.answer(.rename) }
+                Button("Rename") { operation.answer(.rename) }
                     .help("Keep both: the copy gets a new name")
-                Button("Rename All") { manager.answer(.renameAll) }
+                Button("Rename All") { operation.answer(.renameAll) }
                 Spacer()
-                Button("Cancel") { manager.cancel() }
+                Button("Cancel") { operation.cancel() }
             }
         }
         .padding(10)
@@ -613,7 +645,7 @@ struct FileOperationProgressView: View {
     }
 
     private var icon: String {
-        switch manager.current?.kind {
+        switch operation.job.kind {
         case .move: return "arrow.right.doc.on.clipboard"
         case .unpack, .extract: return "shippingbox.and.arrow.backward.fill"
         case .dropboxDownload: return "icloud.and.arrow.down"
@@ -624,7 +656,7 @@ struct FileOperationProgressView: View {
     }
 
     private var details: some View {
-        let p = manager.progress
+        let p = operation.progress
         return VStack(alignment: .leading, spacing: 8) {
             if p.isScanning {
                 Text("Counting files… \(p.totalFiles) file(s), \(size(p.totalBytes))")
@@ -638,8 +670,8 @@ struct FileOperationProgressView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(p.lanes) { lane in laneRow(lane) }
                 }
-                .onAppear { FileOperationManager.fitDialog(lanes: p.lanes.count) }
-                .onChange(of: p.lanes.count) { _, n in FileOperationManager.fitDialog(lanes: n) }
+                .onAppear { operation.fitWindow() }
+                .onChange(of: p.lanes.count) { operation.fitWindow() }
             } else if p.currentFileTotal > 0 {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack {
@@ -667,12 +699,11 @@ struct FileOperationProgressView: View {
             }
 
             HStack(spacing: 18) {
-                stat("Speed", manager.isPaused ? "paused" : FileOperationManager.speed(p.bytesPerSecond))
+                stat("Speed", operation.isPaused ? "paused" : FileOperationManager.speed(p.bytesPerSecond))
                 stat("Elapsed", FileOperationManager.duration(p.elapsedSeconds))
-                stat("Remaining", manager.isPaused ? "--:--" : FileOperationManager.duration(p.remainingSeconds))
+                stat("Remaining", operation.isPaused ? "--:--" : FileOperationManager.duration(p.remainingSeconds))
             }
         }
-        .onAppear { lastTitle = manager.current?.title ?? lastTitle }
     }
 
     /// One of the files moving in parallel: its own bar, percent and speed.
@@ -683,7 +714,7 @@ struct FileOperationProgressView: View {
                 Spacer()
                 Text(String(format: "%3.0f%%", lane.fraction * 100) + "   " + size(lane.bytes) + " / " + size(lane.total))
                     .font(.system(size: 10.5, design: .monospaced))
-                Text(manager.isPaused ? "paused" : FileOperationManager.speed(lane.bytesPerSecond))
+                Text(operation.isPaused ? "paused" : FileOperationManager.speed(lane.bytesPerSecond))
                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                     .frame(width: 86, alignment: .trailing)
             }
@@ -713,32 +744,46 @@ struct FileOperationProgressView: View {
 
     private var buttons: some View {
         HStack {
-            Button("Background") { manager.hideDialog() }
+            Button("Background") { operation.hideWindow() }
                 .help("Hide this window; the job keeps running (the toolbar shows its progress)")
             Spacer()
-            Button(manager.isPaused ? "Resume" : "Pause") { manager.togglePause() }
-                .disabled(manager.current == nil)
-            Button("Cancel") { manager.cancel() }
+            Button(operation.isPaused ? "Resume" : "Pause") { operation.togglePause() }
+                .disabled(!operation.isRunning)
+            Button("Cancel") { operation.cancel() }
                 .keyboardShortcut(.cancelAction)
-                .disabled(manager.current == nil)
+                .disabled(!operation.isRunning)
         }
     }
 }
 
-/// Small toolbar indicator while a job runs in the background; click to show the dialog.
-/// Drawn in the theme's toolbar colours like the other toolbar buttons.
-struct FileOperationIndicator: View {
+/// One small toolbar indicator per running job; click to show its window.
+struct FileOperationIndicators: View {
     let palette: CommanderThemePalette
     @ObservedObject private var manager = FileOperationManager.shared
 
     var body: some View {
-        if let job = manager.current {
-            let fraction = manager.progress.fractionCompleted
+        ForEach(manager.operations) { FileOperationIndicator(palette: palette, operation: $0) }
+        if !manager.queued.isEmpty {
+            Text("+\(manager.queued.count)")
+                .font(.system(size: 10.5, weight: .bold))
+                .foregroundColor(palette.regularFileText.swiftUIColor)
+                .help("Queued:\n" + manager.queued.map(\.title).joined(separator: "\n"))
+        }
+    }
+}
+
+/// Drawn in the theme's toolbar colours like the other toolbar buttons.
+struct FileOperationIndicator: View {
+    let palette: CommanderThemePalette
+    @ObservedObject var operation: FileOperation
+
+    var body: some View {
+            let fraction = operation.progress.fractionCompleted
             Button {
-                manager.showDialog()
+                operation.showWindow()
             } label: {
                 HStack(spacing: 5) {
-                    Image(systemName: manager.isPaused ? "pause.fill" : "doc.on.doc")
+                    Image(systemName: operation.isPaused ? "pause.fill" : "doc.on.doc")
                         .font(.system(size: 10.5, weight: .bold))
                     Text(String(format: "%.0f%%", fraction * 100))
                         .font(.system(size: 10.5, weight: .bold, design: .monospaced))
@@ -762,8 +807,7 @@ struct FileOperationIndicator: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(job.title + (manager.queued.isEmpty ? "" : " (+\(manager.queued.count) queued)") + " – click to show")
-        }
+            .help(operation.job.title + " – click to show")
     }
 }
 
@@ -776,7 +820,7 @@ struct FileOperationProgressLauncher: View {
             .frame(width: 1, height: 1)
             .onAppear {
                 viewModel.activeSheet = nil
-                FileOperationManager.shared.showDialog()
+                FileOperationManager.shared.showAll()
             }
     }
 }

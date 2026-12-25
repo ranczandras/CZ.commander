@@ -169,7 +169,7 @@ public struct MainCommanderWindowView: View {
             .help("Target = Source")
 
             // Copy / move / unpack running in the background
-            FileOperationIndicator(palette: palette)
+            FileOperationIndicators(palette: palette)
 
             if !viewModel.shelf.isEmpty {
                 quickToolButton(title: "Shelf (\(viewModel.shelf.count))", symbol: "tray.full", help: "Items collected to be copied or moved together") {
@@ -567,16 +567,23 @@ struct DeleteConfirmSheetView: View {
                 .keyboardShortcut(.cancelAction)
                 Button(permanent ? "Delete permanently (Enter)"
                                  : "Delete (Enter)") {
-                    let toDelete = items
-                    close()
-                    viewModel.performDelete(items: toDelete, permanent: permanent, secureWipe: secureWipe)
+                    delete()
                 }
+                .help("The Delete key does the same")
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(SquareProminentButtonStyle())
             }
         }
         .padding(18)
         .frame(width: 420)
+        // Cmd+Delete, then Delete again (Cmd still held or not) deletes without reaching for Enter.
+        .onAppear { CommanderKeyboardRouter.shared.setDialogKeys([51: { delete() }, 117: { delete() }]) }
+    }
+
+    private func delete() {
+        let toDelete = items
+        close()
+        viewModel.performDelete(items: toDelete, permanent: permanent, secureWipe: secureWipe)
     }
 
     private func close() {

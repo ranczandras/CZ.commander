@@ -74,11 +74,13 @@ extension FileOperationManager {
         vm.activeSheet = .transferConfirm
     }
 
-    /// OK / Cancel / Esc on the first pending transfer; the next one (if any) is shown after.
-    func resolvePending(start: Bool) {
+    /// OK / F2 / Cancel / Esc on the first pending transfer; the next one (if any) is shown after.
+    func resolvePending(start: Bool, queue: Bool = false) {
         guard !pendingTransfers.isEmpty else { return }
         let p = pendingTransfers.removeFirst()
+        queuesNextJobs = queue
         if start { p.start() } else { p.onCancel?() }
+        queuesNextJobs = false
         if !pendingTransfers.isEmpty {
             DispatchQueue.main.async { self.showConfirmation() }
         }
@@ -115,22 +117,21 @@ struct TransferConfirmSheetView: View {
                 .overlay(Rectangle().stroke(Color.primary.opacity(0.15), lineWidth: 1))
                 TransferTotalsLine(localPaths: p.localPaths, dropbox: p.dropbox)
                 HStack {
+                    Button("Queue (F2)") { start(queue: true) }
+                        .help("Wait until the running copies have finished")
                     Spacer()
                     Button("Cancel (Esc)") {
                         CommanderDialog.close(viewModel)  // onDisappear cancels it
                     }
                     .keyboardShortcut(.cancelAction)
-                    Button("Start (Enter)") {
-                        decided = true
-                        CommanderDialog.close(viewModel)
-                        manager.resolvePending(start: true)
-                    }
+                    Button("Start (Enter)") { start(queue: false) }
                     .buttonStyle(SquareProminentButtonStyle())
                     .keyboardShortcut(.defaultAction)
                 }
             }
             .padding(20)
             .frame(width: 560)
+            .onAppear { CommanderKeyboardRouter.shared.setDialogKeys([120: { start(queue: true) }]) }  // F2
             .onDisappear {
                 // Closed with Cancel or Esc: tell the waiting side (a Finder drop waits for it).
                 if !decided { manager.resolvePending(start: false) }
@@ -138,6 +139,13 @@ struct TransferConfirmSheetView: View {
         } else {
             Color.clear.frame(width: 1, height: 1).onAppear { CommanderDialog.close(viewModel) }
         }
+    }
+
+    private func start(queue: Bool) {
+        guard !decided else { return }
+        decided = true
+        CommanderDialog.close(viewModel)
+        manager.resolvePending(start: true, queue: queue)
     }
 
     private func row(_ label: String, _ text: String) -> some View {

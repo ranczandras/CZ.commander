@@ -71,6 +71,15 @@ enum AuxWindow {
     static var closeHandlers: [String: () -> Void] = [:]
 
     static func hide(_ id: String) { windows[id]?.orderOut(nil) }
+    /// For windows with content of their own (one per copy): the next one with this id starts anew.
+    static func discard(_ id: String) {
+        closeHandlers[id] = nil
+        framesBeforeZoom[id] = nil
+        guard let window = windows.removeValue(forKey: id) else { return }
+        window.setFrameAutosaveName("")
+        window.orderOut(nil)
+        window.contentView = nil
+    }
     static func close(_ id: String) {
         if let handler = closeHandlers[id] { handler() } else { hide(id) }
     }

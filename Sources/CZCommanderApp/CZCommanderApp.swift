@@ -212,8 +212,8 @@ public struct CZCommanderMainApp: App {
                 viewModel.activePanel.calculateAllDirectorySizes()
             }
 
-            Button("Background Transfer Manager...") {
-                viewModel.activeSheet = .backgroundTransferManager
+            Button("Show Running Copies and the Queue...") {
+                FileOperationManager.shared.showAll()
             }
             Divider()
             Button("Cleanup: Trash, Caches, Logs...") {
@@ -603,7 +603,58 @@ public final class CommanderAppDelegate: NSObject, NSApplicationDelegate {
                 FileManager.default.createFile(atPath: dst + "/Footage/clip1.mov", contents: Data(count: 1000))
                 let m = FileOperationManager.shared
                 m.copy([src + "/Footage"], to: dst)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) { m.cancel() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) { m.cancelAll() }
+            case "shelfclose":
+                // Esc and a click in the main window close the shelf; the result goes to shelfclose.txt.
+                var lines = ""
+                func post(_ type: NSEvent.EventType, key: UInt16? = nil) {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    let event = key.flatMap {
+                        NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: now, windowNumber: window.windowNumber,
+                                         context: nil, characters: "\u{1B}", charactersIgnoringModifiers: "\u{1B}", isARepeat: false, keyCode: $0)
+                    } ?? NSEvent.mouseEvent(with: type, location: NSPoint(x: 5, y: 3), modifierFlags: [], timestamp: now, windowNumber: window.windowNumber,
+                                            context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+                    if let event { NSApp.postEvent(event, atStart: false) }
+                }
+                let shelf = ShelfWindowController.id
+                for (step, name) in ["esc", "click"].enumerated() {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + Double(step) * 1.5) {
+                        ShelfWindowController.show(viewModel: vm)
+                        lines += "\(name): open=\(AuxWindow.isVisible(shelf))"
+                        if name == "esc" { post(.keyDown, key: 53) } else { post(.leftMouseDown); post(.leftMouseUp) }
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + Double(step) * 1.5 + 0.8) {
+                        lines += " after=\(AuxWindow.isVisible(shelf))\n"
+                        try? lines.write(toFile: (dir as NSString).appendingPathComponent("shelfclose.txt"), atomically: true, encoding: .utf8)
+                    }
+                }
+            case "parallel":
+                // Two copies side by side and one waiting in the queue; states go to parallel.txt.
+                let big = (dir as NSString).appendingPathComponent("parallel-src")
+                try? FileManager.default.createDirectory(atPath: big, withIntermediateDirectories: true)
+                let to = env["CZ_SNAPSHOT_PARALLEL_TARGET"] ?? (dir as NSString).appendingPathComponent("parallel-dst")
+                let m = FileOperationManager.shared
+                func note(_ what: String) {
+                    let line = what + ": running=\(m.operations.filter(\.isRunning).map { "\($0.job.title.prefix(12))@\($0.windowID) \($0.progress.processedFiles)/\($0.progress.totalFiles)" }) queued=\(m.queued.count)\n"
+                    let url = URL(fileURLWithPath: dir).appendingPathComponent("parallel.txt")
+                    try? (((try? String(contentsOf: url, encoding: .utf8)) ?? "") + line).write(to: url, atomically: true, encoding: .utf8)
+                }
+                for name in ["one", "two", "three"] {
+                    try? FileManager.default.createDirectory(atPath: big + "/" + name, withIntermediateDirectories: true)
+                    for i in 0..<40 { FileManager.default.createFile(atPath: big + "/\(name)/f\(i).bin", contents: Data(count: 4096)) }
+                }
+                m.copy([big + "/one"], to: to)
+                m.copy([big + "/two"], to: to)
+                m.copy([big + "/three"], to: to, queue: true)
+                note("start")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                    for id in ["fileop", "fileop-1"] {
+                        guard let view = AuxWindow.window(id)?.contentView, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { continue }
+                        view.cacheDisplay(in: view.bounds, to: rep)
+                        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dir).appendingPathComponent(id + ".png"))
+                    }
+                }
+                for t in stride(from: 0.5, through: 20, by: 0.5) { DispatchQueue.main.asyncAfter(deadline: .now() + t) { note("\(t)s") } }
             case "lanes":
                 FileOperationManager.shared.showLanePreview()
             case "fileopbg":
@@ -613,8 +664,8 @@ public final class CommanderAppDelegate: NSObject, NSApplicationDelegate {
                 FileManager.default.createFile(atPath: src + "/clip.mov", contents: Data(count: 2_000_000))
                 let m = FileOperationManager.shared
                 m.copy([src + "/clip.mov"], to: (dir as NSString).appendingPathComponent("fileopbg-dst"), background: true)
-                m.togglePause()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) { m.cancel() }
+                m.operations.last?.togglePause()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) { m.cancelAll() }
             case "pbcheck":
                 // Writes a dragged Dropbox item to a private pasteboard and reads it back (drop test).
                 let entry = DropboxEntry(name: "clip.mov", isFolder: false, size: 5, modified: nil, location: .own("/Test/clip.mov"))
@@ -646,7 +697,7 @@ public final class CommanderAppDelegate: NSObject, NSApplicationDelegate {
             case "copy": vm.activeSheet = .copyDialog(sources: Array(vm.activePanel.displayedItems.suffix(2)), destinationDir: vm.inactivePanel.currentPath, isMove: false)
             default: break
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + (dialogs[i] == "uninstaller" ? 6.0 : (dialogs[i] == "fileop" ? 2.0 : 1.0))) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + (dialogs[i] == "uninstaller" ? 6.0 : (dialogs[i] == "fileop" ? 2.0 : (dialogs[i] == "parallel" ? 21.0 : (dialogs[i] == "shelfclose" ? 3.5 : 1.0))))) {
                 let shotWindow = AuxWindow.window(["password", "lanes"].contains(dialogs[i]) ? "fileop" : dialogs[i]) ?? window
                 if let view = shotWindow.contentView, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
                     view.cacheDisplay(in: view.bounds, to: rep)
@@ -695,10 +746,13 @@ public final class CommanderAppDelegate: NSObject, NSApplicationDelegate {
                         let isF5 = ch == "%"
                         let isSpace = ch == "~"
                         let isUndo = ch == "`"  // Cmd+Z
-                        let text = isBack ? "\u{7F}" : (isF3 ? "\u{F706}" : (isReturn ? "\r" : (isF5 ? "\u{F708}" : (isSpace ? " " : (isUndo ? "z" : String(ch))))))
-                        if let ev = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: isUndo ? .command : [], timestamp: ProcessInfo.processInfo.systemUptime,
+                        let isF2 = ch == "#"
+                        let isEsc = ch == "!"
+                        let isCmdDelete = ch == "$"
+                        let text = isBack || isCmdDelete ? "\u{7F}" : (isF3 ? "\u{F706}" : (isReturn ? "\r" : (isF5 ? "\u{F708}" : (isSpace ? " " : (isUndo ? "z" : (isF2 ? "\u{F705}" : (isEsc ? "\u{1B}" : String(ch))))))))
+                        if let ev = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: isUndo || isCmdDelete ? .command : [], timestamp: ProcessInfo.processInfo.systemUptime,
                                                      windowNumber: window.windowNumber, context: nil, characters: text,
-                                                     charactersIgnoringModifiers: text, isARepeat: false, keyCode: isBack ? 51 : (isF3 ? 99 : (isReturn ? 36 : (isF5 ? 96 : (isSpace ? 49 : 0))))) {
+                                                     charactersIgnoringModifiers: text, isARepeat: false, keyCode: isBack || isCmdDelete ? 51 : (isF3 ? 99 : (isReturn ? 36 : (isF5 ? 96 : (isSpace ? 49 : (isF2 ? 120 : (isEsc ? 53 : 0))))))) {
                             NSApp.postEvent(ev, atStart: false)
                         }
                     }
@@ -781,6 +835,14 @@ public final class CommanderKeyboardRouter {
     public weak var viewModel: CommanderViewModel?
     public weak var keyCaptureView: CommanderKeyCaptureNSView?
     private var keyMonitor: Any?
+    private var dialogKeys: [UInt16: () -> Void] = [:]
+    private var dialogKeysOwner: String?
+
+    /// Extra keys of the dialog that is open now, by key code. They end with that dialog.
+    func setDialogKeys(_ keys: [UInt16: () -> Void]) {
+        dialogKeys = keys
+        dialogKeysOwner = (viewModel ?? CommanderViewModel.shared).activeSheet?.id
+    }
     private var lastHandledTimestamp: TimeInterval = -1
 
     public func installMonitorsIfNeeded() {
@@ -829,6 +891,14 @@ public final class CommanderKeyboardRouter {
             return false
         }
 
+        // Esc closes the shelf first, from the shelf itself and from the panels.
+        if event.keyCode == 53, vm.activeSheet == nil,
+           event.window === MainWindowController.window || event.window === AuxWindow.window(ShelfWindowController.id),
+           ShelfWindowController.closeIfOpen() {
+            lastHandledTimestamp = event.timestamp
+            return true
+        }
+
         // Tool windows (YouTube, Uninstaller) handle their own keys.
         if let win = event.window, AuxWindow.isAuxWindow(win) {
             return false
@@ -841,6 +911,12 @@ public final class CommanderKeyboardRouter {
 
         // 1. If a modal sheet is open: allow Esc to close it, otherwise let the sheet handle keys
         if vm.activeSheet != nil {
+            if let action = dialogKeys[event.keyCode], dialogKeysOwner == vm.activeSheet?.id {
+                lastHandledTimestamp = event.timestamp
+                // Only a new press counts: holding Cmd+Delete must not answer its own question.
+                if !event.isARepeat { action() }
+                return true
+            }
             if event.keyCode == 53 { // Esc
                 vm.activeSheet = nil
                 lastHandledTimestamp = event.timestamp
