@@ -4,7 +4,8 @@ import Darwin
 // Copy / move with live progress (Total Commander style): current file, bytes of the current
 // file and of the whole job, speed, pause and cancel. Data is copied with copyfile(3), which
 // clones on APFS when it can (instant) and reports progress while it copies; folders are
-// merged into existing ones, moves on the same volume are renames.
+// merged into existing ones, moves on the same volume are renames. Small files are copied several
+// at a time (SmallFilePool), big ones one by one.
 
 /// Pause / cancel switch shared between the UI and a running transfer.
 public final class TransferControl: @unchecked Sendable {
@@ -48,6 +49,12 @@ public final class TransferControl: @unchecked Sendable {
             case .cancel: cancel(); return .cancel
             }
         }
+    }
+
+    /// The policy in force, after a possible "… All" answer.
+    func effectivePolicy(_ policy: OverwritePolicy) -> OverwritePolicy {
+        condition.lock(); defer { condition.unlock() }
+        return stickyPolicy ?? policy
     }
 
     /// Skip when both sizes match, overwrite otherwise (a broken or changed copy).
@@ -182,6 +189,7 @@ public enum TransferEngine {
     static let stateCopied: UInt32 = 8
     static let stateWasCloned: UInt32 = 10
     static let whatCopyData: Int32 = 4
+    static let stageError: Int32 = 3
     static let stageProgress: Int32 = 4
     static let resultContinue: Int32 = 0
     static let resultQuit: Int32 = 2
@@ -248,22 +256,28 @@ public enum TransferEngine {
         // 3. Run. A move across volumes copies everything first; the originals are removed only
         // after the whole job went through (cancel or an error leaves every source in place).
         let ledger = MoveLedger()
+        let tuning = SmallFilePool.tuning(paths: [destDir] + sources.prefix(1))
+        let pool = SmallFilePool(workers: tuning.workers, sizeLimit: tuning.sizeLimit, options: options,
+                                 control: control, reporter: reporter, ledger: isMove ? ledger : nil)
+        defer { pool.close() }
         for top in tops {
             reporter.progress.currentFileName = (top.src as NSString).lastPathComponent
             reporter.progress.currentSourcePath = top.src
             reporter.progress.currentDestinationPath = top.dst
             try checkpoint(control, reporter)
             if top.rename {
+                try pool.drain()
                 if let final = try renameTop(src: top.src, dst: top.dst, options: options, reporter: reporter, reporterControl: control) {
                     created.append(final)
                 }
                 continue
             }
             if let final = try copyTree(src: top.src, dst: top.dst, isMove: isMove, options: options,
-                                        control: control, reporter: reporter, ledger: ledger) {
+                                        control: control, reporter: reporter, ledger: ledger, pool: pool) {
                 created.append(final)
             }
         }
+        try pool.drain()
         if isMove && (!ledger.files.isEmpty || !ledger.directories.isEmpty) {
             reporter.progress.currentFileName = "Removing the originals…"
             reporter.progress.currentSourcePath = ""
@@ -354,9 +368,11 @@ public enum TransferEngine {
     }
 
     /// Copies one item (recursively). Returns its final destination path or nil when skipped.
+    /// With a `pool`, small files may still be on their way when this returns: `pool.drain()` waits.
     static func copyTree(src: String, dst: String, isMove: Bool, options: FileOperationOptions,
                          control: TransferControl?, reporter: TransferReporter,
-                         ledger: MoveLedger = MoveLedger()) throws -> String? {
+                         ledger: MoveLedger = MoveLedger(), pool: SmallFilePool? = nil,
+                         folder: SmallFilePool.Folder? = nil) throws -> String? {
         // Show what comes next even while paused.
         reporter.progress.currentFileName = (src as NSString).lastPathComponent
         reporter.progress.currentSourcePath = src
@@ -368,6 +384,7 @@ public enum TransferEngine {
                           userInfo: [NSLocalizedDescriptionKey: "Cannot read \(src): \(String(cString: strerror(errno)))"])
         }
         let isDir = (st.st_mode & S_IFMT) == S_IFDIR
+        if let pool { try settle(pool, src: src, dst: dst, isDir: isDir, policy: options.overwritePolicy, control: control) }
 
         // Copying onto the very same item (same folder reached through another spelling): make a copy
         // next to it instead of "overwriting" the source with itself.
@@ -393,15 +410,27 @@ public enum TransferEngine {
                 try fm.createDirectory(atPath: target, withIntermediateDirectories: false)
             }
             // An unreadable folder is an error, never an "empty" copy (a move would then delete it).
+            let node = try pool?.folder(src: src, dst: target, parent: folder)
             let children = try fm.contentsOfDirectory(atPath: src).sorted()
             for child in children {
                 _ = try copyTree(src: (src as NSString).appendingPathComponent(child),
                                  dst: (target as NSString).appendingPathComponent(child),
-                                 isMove: isMove, options: options, control: control, reporter: reporter, ledger: ledger)
+                                 isMove: isMove, options: options, control: control, reporter: reporter, ledger: ledger, pool: pool, folder: node)
             }
             // Folder metadata last, so the copied children do not change its dates again.
-            _ = copyfile(src, target, nil, copyfile_flags_t(cfMetadata))
+            if let pool, let node {
+                pool.walked(node)
+            } else {
+                _ = copyfile(src, target, nil, copyfile_flags_t(cfMetadata))
+            }
             if isMove { ledger.directories.append(src) }
+            return target
+        }
+
+        let kind = st.st_mode & S_IFMT
+        if let pool, kind == S_IFLNK || (kind == S_IFREG && Int64(st.st_size) <= pool.sizeLimit) {
+            // Counted, and noted for a move, when the pool has copied it.
+            try pool.submit(src: src, target: resolved, size: Int64(st.st_size), folder: folder)
             return target
         }
 
@@ -414,6 +443,22 @@ public enum TransferEngine {
         resolved.commit()
         if isMove { ledger.files.append(src) }
         return target
+    }
+
+    /// Waits for the files in flight when the decision about `dst` depends on them: the same target
+    /// is being written, the user is asked, or a free name ("a (2).txt") has to be found.
+    private static func settle(_ pool: SmallFilePool, src: String, dst: String, isDir: Bool,
+                               policy: OverwritePolicy, control: TransferControl?) throws {
+        if pool.isPending(dst) { return try pool.drain() }
+        var st = stat()
+        guard lstat(dst, &st) == 0 else { return }
+        let dstIsDir = (st.st_mode & S_IFMT) == S_IFDIR
+        if isDir != dstIsDir || isSameItem(src, dst) { return try pool.drain() }
+        if isDir { return }
+        switch control?.effectivePolicy(policy) ?? policy {
+        case .overwriteAll, .skipAll, .overwriteOlder: return
+        case .ask, .autoRenameSource, .autoRenameTarget: try pool.drain()
+        }
     }
 
     /// Where an item goes. When an existing file is overwritten it is first moved aside to `backup`
@@ -523,6 +568,8 @@ public enum TransferEngine {
         let reporter: TransferReporter
         let base: Int64
         var cancelled = false
+        /// Why reading or writing the data failed (errno), 0 when it did not.
+        var dataError: Int32 = 0
 
         init(control: TransferControl?, reporter: TransferReporter, base: Int64) {
             self.control = control
@@ -544,8 +591,16 @@ public enum TransferEngine {
         let state = copyfile_state_alloc()
         defer { copyfile_state_free(state) }
         let callback: copyfile_callback_t = { what, stage, state, _, _, ctx in
+            let code = errno
             guard let ctx else { return TransferEngine.resultContinue }
             let box = Unmanaged<CopyContext>.fromOpaque(ctx).takeUnretainedValue()
+            // "Continue" would make copyfile repeat the failed write forever (a full drive, a
+            // disconnected one). Only the data matters here: a target that cannot store some
+            // metadata still gets the file.
+            if what == TransferEngine.whatCopyData && stage == TransferEngine.stageError {
+                box.dataError = code
+                return TransferEngine.resultQuit
+            }
             if what == TransferEngine.whatCopyData && stage == TransferEngine.stageProgress {
                 var copied: off_t = 0
                 copyfile_state_get(state, TransferEngine.stateCopied, &copied)
@@ -574,7 +629,7 @@ public enum TransferEngine {
         let flags = copyfile_flags_t(cfClone | cfExcl | cfNoFollowSrc | cfMetadata | cfData)
         let rc = withExtendedLifetime(context) { copyfile(src, dst, state, flags) }
         if rc != 0 {
-            let err = errno
+            let err = context.dataError != 0 ? context.dataError : errno
             // Never leave a half-written file behind; EEXIST means the file there is not ours.
             if err != EEXIST { unlink(dst) }
             if context.cancelled || (control?.isCancelled ?? false) { throw TransferCancelledError() }
